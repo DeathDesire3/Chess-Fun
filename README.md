@@ -16,7 +16,7 @@ python3 -m http.server 8000
 1. Push to `main`.
 2. On GitHub: **Settings → Pages → Build and deployment**.
 3. Source: **Deploy from a branch**, Branch: **main**, folder **/ (root)** → Save.
-4. After a minute the game is live at `https://deathdesire3.github.io/chess-fun/`.
+4. After a minute the game is live at `https://deathdesire3.github.io/Chess-Fun/`.
 
 ## How it works
 
