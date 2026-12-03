@@ -196,11 +196,11 @@ boardEl.addEventListener('click', (e) => {
   if (selected) {
     const legal = game.moves({ square: selected, verbose: true }).find((m) => m.to === sq);
     if (legal) {
-      const move = game.move({ from: selected, to: sq, promotion: 'q' }); // auto-queen
-      lastMove = { from: move.from, to: move.to };
-      selected = null;
-      render();
-      maybeEngineMove();
+      if (legal.promotion) {
+        showPromotion(selected, sq);
+      } else {
+        makePlayerMove(selected, sq);
+      }
       return;
     }
     selected = null;
@@ -208,11 +208,54 @@ boardEl.addEventListener('click', (e) => {
   }
 });
 
+function makePlayerMove(from, to, promotion) {
+  const move = game.move({ from, to, promotion });
+  if (!move) return;
+  lastMove = { from: move.from, to: move.to };
+  selected = null;
+  render();
+  maybeEngineMove();
+}
+
+// ---------- Promotion picker ----------
+const promoEl = document.getElementById('promo');
+const promoChoicesEl = document.getElementById('promoChoices');
+let pendingPromotion = null; // { from, to }
+
+function showPromotion(from, to) {
+  pendingPromotion = { from, to };
+  promoChoicesEl.innerHTML = '';
+  for (const type of ['q', 'r', 'b', 'n']) {
+    const btn = document.createElement('button');
+    btn.title = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' }[type];
+    btn.innerHTML = `<span class="piece ${playerColor}">${GLYPHS[type]}︎</span>`;
+    btn.addEventListener('click', () => {
+      const { from, to } = pendingPromotion;
+      hidePromotion();
+      makePlayerMove(from, to, type);
+    });
+    promoChoicesEl.appendChild(btn);
+  }
+  promoEl.hidden = false;
+}
+
+function hidePromotion() {
+  pendingPromotion = null;
+  promoEl.hidden = true;
+}
+
+document.getElementById('promoCancel').addEventListener('click', () => {
+  hidePromotion();
+  selected = null;
+  render();
+});
+
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
 levelSel.addEventListener('change', () => engineReady && applyLevel());
 
 document.getElementById('undo').addEventListener('click', () => {
+  hidePromotion();
   cancelSearch();
   // Undo back to the player's turn (usually your move + the bot's reply)
   game.undo();
@@ -231,6 +274,7 @@ document.getElementById('flip').addEventListener('click', () => {
 });
 
 function newGame() {
+  hidePromotion();
   cancelSearch();
   game.reset();
   playerColor = colorSel.value;

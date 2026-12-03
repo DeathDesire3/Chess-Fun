@@ -28,7 +28,7 @@ Bot strength uses Stockfish's `Skill Level` option (0–20) plus a short think t
 
 ## Controls
 
-- Click a piece, then click a highlighted square to move. Pawns auto-promote to a queen.
+- Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
 - **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
 
 ## Licenses

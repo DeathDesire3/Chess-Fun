@@ -34,7 +34,16 @@
     </section>
 
     <div class="game">
-      <div id="board" class="board" aria-label="Chess board"></div>
+      <div class="board-wrap">
+        <div id="board" class="board" aria-label="Chess board"></div>
+        <div id="promo" class="promo" hidden>
+          <div class="promo-box">
+            <p>Promote to:</p>
+            <div id="promoChoices" class="promo-choices"></div>
+            <button id="promoCancel" class="promo-cancel">Cancel</button>
+          </div>
+        </div>
+      </div>
       <aside class="side">
         <p id="status" class="status">Loading…</p>
         <ol id="moves" class="moves"></ol>
