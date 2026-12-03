@@ -48,6 +48,29 @@ const NAMES = { k: 'King', q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight', p: '
 const VALUE = { p: 100, n: 300, b: 320, r: 500, q: 900, k: 0 };
 const FILES = 'abcdefgh';
 
+// Piece sets: 'unicode' text glyphs, or pixel-art PNGs made in Aseprite
+// (assets/pieces/<set>/<colour><PIECE>.png, e.g. classic/wK.png)
+const pieceSetSel = document.getElementById('pieceSet');
+let pieceSet = 'unicode';
+try { pieceSet = localStorage.getItem('pieceSet') || 'unicode'; } catch {}
+pieceSetSel.value = pieceSet;
+if (!pieceSetSel.value) pieceSetSel.value = pieceSet = 'unicode';
+
+function pieceEl(color, type, gold = false) {
+  if (pieceSet === 'unicode') {
+    const span = document.createElement('span');
+    span.className = `piece ${color}` + (gold ? ' gold' : '');
+    span.textContent = GLYPHS[type] + '\uFE0E';
+    return span;
+  }
+  const img = document.createElement('img');
+  img.className = 'piece pixel' + (gold ? ' gold' : '');
+  img.src = `assets/pieces/${pieceSet}/${color}${type.toUpperCase()}.png`;
+  img.alt = `${color === 'w' ? 'White' : 'Black'} ${NAMES[type]}`;
+  img.draggable = false;
+  return img;
+}
+
 const botColor = () => (playerColor === 'w' ? 'b' : 'w');
 
 // ---------- Rules helpers (chess.js + Golden Touch) ----------
@@ -362,12 +385,7 @@ function render() {
       }
 
       const piece = game.get(sq);
-      if (piece) {
-        const span = document.createElement('span');
-        span.className = `piece ${piece.color}` + (frozen.has(sq) ? ' gold' : '');
-        span.textContent = GLYPHS[piece.type] + '︎';
-        div.appendChild(span);
-      }
+      if (piece) div.appendChild(pieceEl(piece.color, piece.type, frozen.has(sq)));
 
       // Coordinates on the edges
       if (row === 7) div.appendChild(coord('file', FILES[fileIdx]));
@@ -488,7 +506,7 @@ function showPromotion(from, to) {
   for (const type of ['q', 'r', 'b', 'n']) {
     const btn = document.createElement('button');
     btn.title = NAMES[type];
-    btn.innerHTML = `<span class="piece ${playerColor}">${GLYPHS[type]}︎</span>`;
+    btn.appendChild(pieceEl(playerColor, type));
     btn.addEventListener('click', () => {
       const { from, to } = pendingPromotion;
       hidePromotion();
@@ -528,6 +546,12 @@ document.getElementById('undo').addEventListener('click', () => {
   notice = '';
   render();
   maybeEngineMove(); // e.g. playing Black and undid back to the start
+});
+
+pieceSetSel.addEventListener('change', () => {
+  pieceSet = pieceSetSel.value;
+  try { localStorage.setItem('pieceSet', pieceSet); } catch {}
+  render();
 });
 
 document.getElementById('flip').addEventListener('click', () => {

@@ -53,6 +53,16 @@ Limit: it's one reply deep. Further ahead, Stockfish assumes gold pieces can mov
 - Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
 - Pick an **Opponent**, **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
 
+## Piece sets
+
+Pick under **Pieces** (remembered in your browser):
+
+- **Unicode** – the original text glyphs.
+- **Classic (pixel)** – ivory & walnut, gold accents.
+- **Fantasy (pixel)** – frost-white with sapphire vs obsidian with ruby: helmeted pawns, flag towers, wizard bishops, dragon-horse knights.
+
+The pixel sets are 16×16 sprites made with Aseprite (`assets/pieces/<set>/<colour><PIECE>.png`, plus a sprite sheet per set). To tweak them, edit the text grids in `tools/pieces/designs.py` (outline and shading are generated automatically) and rebuild with `tools/pieces/build_pieces.lua` in Aseprite.
+
 ## Licenses
 
 chess.js is BSD-2-Clause (`lib/CHESSJS-LICENSE.txt`). Stockfish is GPLv3 (`lib/STOCKFISH-LICENSE.txt`).
