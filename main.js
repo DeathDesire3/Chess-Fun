@@ -1,4 +1,5 @@
 import { Chess } from './lib/chess.js';
+import { newDeck, handValue, isRed, botShouldHit } from './blackjack.js';
 
 // ---------- DOM ----------
 const boardEl = document.getElementById('board');
@@ -40,7 +41,19 @@ let notice = '';
 // Golden Touch: square -> colour of the frozen piece. A frozen piece can't
 // move on its owner's next turn; it thaws once that owner has made a move.
 let frozen = new Map();
-const frozenStack = [];   // snapshot of `frozen` before each move (for Undo)
+
+// Blackjack Tile: a random square; the piece that steps on it may challenge an
+// enemy piece within 2 squares to a blackjack duel (first to 3) – loser vanishes.
+const bjToggle = document.getElementById('bjToggle');
+let tile = null;              // square of the tile, or null
+let tileEverAppeared = false; // 10% per move until the first one, then 0.5%
+let busy = false;             // a Blackjack challenge / duel is in progress
+
+// The board can change outside normal chess moves (pieces vanish), so we keep
+// our own move list, repetition counts and full snapshots for Undo.
+let sanList = [];
+let positionCounts = new Map();
+let history = [];
 
 // Solid glyphs for both sides (coloured with CSS). ︎ stops emoji rendering.
 const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
@@ -99,20 +112,55 @@ function forwardDiagonals(sq, color) {
   return out;
 }
 
+const positionKey = (fen) => fen.split(' ').slice(0, 4).join(' ');
+
+function recordPosition() {
+  const k = positionKey(game.fen());
+  positionCounts.set(k, (positionCounts.get(k) || 0) + 1);
+}
+
 function gameOverState() {
   if (legalMoves().length === 0) return game.inCheck() ? 'checkmate' : 'stalemate';
-  if (game.isThreefoldRepetition()) return 'threefold';
+  if ((positionCounts.get(positionKey(game.fen())) || 0) >= 3) return 'threefold';
   if (game.isInsufficientMaterial()) return 'insufficient';
-  if (game.isDraw()) return 'fifty';
+  if (Number(game.fen().split(' ')[4]) >= 100) return 'fifty';
   return null;
+}
+
+function addNotice(msg) {
+  notice = notice ? notice + '\n' + msg : msg;
+}
+
+function snapshot() {
+  return {
+    fen: game.fen(),
+    frozen: [...frozen],
+    tile,
+    tileEverAppeared,
+    lastMove,
+    sanLen: sanList.length,
+    positionCounts: new Map(positionCounts),
+  };
+}
+
+function restore(snap) {
+  game.load(snap.fen);
+  frozen = new Map(snap.frozen);
+  tile = snap.tile;
+  tileEverAppeared = snap.tileEverAppeared;
+  lastMove = snap.lastMove;
+  sanList.length = snap.sanLen;
+  positionCounts = snap.positionCounts;
 }
 
 // Play a move and apply the Golden Touch rule. Returns the chess.js move.
 function doMove(input) {
-  const snapshot = new Map(frozen);
+  const snap = snapshot();
   const move = game.move(input);
   if (!move) return null;
-  frozenStack.push(snapshot);
+  history.push(snap);
+  sanList.push(move.san);
+  if (move.color === playerColor) notice = '';
 
   // A captured gold piece is gone
   frozen.delete(move.to);
@@ -131,11 +179,7 @@ function doMove(input) {
         touched.push(`${p.color === playerColor ? 'your' : 'his own'} ${NAMES[p.type]} on ${sq}`);
       }
     }
-    notice = touched.length
-      ? `✨ Golden Touch! Midas turned ${touched.join(' and ')} to gold.`
-      : '';
-  } else if (move.color === playerColor) {
-    notice = '';
+    if (touched.length) addNotice(`✨ Golden Touch! Midas turned ${touched.join(' and ')} to gold.`);
   }
 
   lastMove = { from: move.from, to: move.to };
@@ -143,8 +187,8 @@ function doMove(input) {
 }
 
 function undoMove() {
-  if (!game.undo()) return false;
-  frozen = frozenStack.pop() || new Map();
+  if (!history.length) return false;
+  restore(history.pop());
   return true;
 }
 
@@ -212,7 +256,7 @@ function moveTimeMs() {
 }
 
 async function maybeEngineMove() {
-  if (!engineReady || thinking || gameOverState()) return;
+  if (!engineReady || thinking || busy || gameOverState()) return;
   if (game.turn() === playerColor) return;
   thinking = true;
   thinkingText = botId === 'midas' ? 'King Midas is plotting…' : 'Stockfish is thinking…';
@@ -226,8 +270,9 @@ async function maybeEngineMove() {
   if (token !== searchToken) return; // New game / Undo happened meanwhile
 
   thinking = false;
-  if (uci) doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+  const move = uci && doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
   render();
+  if (move) await afterMove(move); // Blackjack Tile + tile spawning
 }
 
 function cancelSearch() {
@@ -354,6 +399,12 @@ function aggressionBonus(m, verified = false) {
 
   // Pawn storms
   if (m.piece === 'p' && !m.captured) b += 8;
+
+  // He loves a gamble: stepping on the Blackjack Tile next to juicy targets
+  if (tile && m.to === tile && m.piece !== 'k') {
+    const best = Math.max(0, ...bjTargets(m.to, m.color).map((sq) => VALUE[game.get(sq).type]));
+    if (best) b += 20 + best * 0.25;
+  }
   return b;
 }
 
@@ -377,6 +428,11 @@ function render() {
       if (sq === selected) div.classList.add('selected');
       if (sq === kingInCheck) div.classList.add('check');
       if (frozen.has(sq)) div.classList.add('golden');
+      if (sq === tile) div.classList.add('bj-tile');
+      if (pickMode) {
+        if (chebyshev(sq, pickMode.from) <= 2) div.classList.add('bj-range');
+        if (pickMode.targets.has(sq)) div.classList.add('bj-target');
+      }
 
       const hint = hints.find((m) => m.to === sq);
       if (hint) {
@@ -406,11 +462,14 @@ function coord(kind, text) {
 }
 
 function renderMoves() {
-  const history = game.history();
   movesEl.innerHTML = '';
-  for (let i = 0; i < history.length; i += 2) {
+  for (let i = 0; i < sanList.length; i += 2) {
     const li = document.createElement('li');
-    li.innerHTML = `<span>${history[i]}</span><span>${history[i + 1] || ''}</span>`;
+    for (const san of [sanList[i], sanList[i + 1] || '']) {
+      const span = document.createElement('span');
+      span.textContent = san;
+      li.appendChild(span);
+    }
     movesEl.appendChild(li);
   }
   movesEl.scrollTop = movesEl.scrollHeight;
@@ -434,12 +493,15 @@ function updateStatus() {
     text = 'Draw – insufficient material.';
   } else if (over === 'fifty') {
     text = 'Draw (50-move rule).';
+  } else if (busy) {
+    text = '🃏 Blackjack!';
   } else if (game.turn() === playerColor) {
     text = game.inCheck() ? 'Your move – you are in check!' : 'Your move.';
   } else {
     text = thinkingText;
   }
   statusEl.textContent = text;
+  document.getElementById('undo').disabled = busy;
   noticeEl.textContent = notice;
   noticeEl.hidden = !notice;
 }
@@ -455,7 +517,13 @@ boardEl.addEventListener('click', (e) => {
   if (!sqEl) return;
   const sq = sqEl.dataset.square;
 
-  if (!engineReady || thinking || gameOverState() || game.turn() !== playerColor) return;
+  // Choosing who to challenge from the Blackjack Tile
+  if (pickMode) {
+    if (pickMode.targets.has(sq)) finishPick(sq);
+    return;
+  }
+
+  if (!engineReady || thinking || busy || gameOverState() || game.turn() !== playerColor) return;
 
   const piece = game.get(sq);
 
@@ -487,11 +555,12 @@ boardEl.addEventListener('click', (e) => {
   }
 });
 
-function makePlayerMove(from, to, promotion) {
+async function makePlayerMove(from, to, promotion) {
   const move = doMove({ from, to, promotion });
   if (!move) return;
   selected = null;
   render();
+  if (!(await afterMove(move))) return;
   maybeEngineMove();
 }
 
@@ -528,20 +597,319 @@ document.getElementById('promoCancel').addEventListener('click', () => {
   render();
 });
 
+
+// ---------- Blackjack Tile ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sideName = (color) => (color === playerColor ? 'Your' : BOTS[botId].name.replace(' 👑', '') + "'s");
+const pieceName = (sq) => {
+  const p = game.get(sq);
+  return `${sideName(p.color)} ${NAMES[p.type]} (${sq})`;
+};
+
+// Enemy pieces (not kings) within the 5x5 square centred on `sq`
+function bjTargets(sq, color) {
+  const out = [];
+  for (const row of game.board()) {
+    for (const p of row) {
+      if (p && p.color !== color && p.type !== 'k' && chebyshev(p.square, sq) <= 2) out.push(p.square);
+    }
+  }
+  return out;
+}
+
+// Would losing this piece leave its own king in check while it's the
+// opponent's turn? (That would be an illegal position, so no gamble.)
+function vanishingExposesKing(sq) {
+  const p = game.get(sq);
+  const test = new Chess(game.fen());
+  test.remove(sq);
+  const king = (() => {
+    for (const row of test.board()) for (const q of row) if (q && q.type === 'k' && q.color === p.color) return q.square;
+  })();
+  return king && test.isAttacked(king, p.color === 'w' ? 'b' : 'w');
+}
+
+function maybeSpawnTile() {
+  if (!bjToggle.checked || tile) return;
+  if (Math.random() >= (tileEverAppeared ? 0.005 : 0.1)) return;
+  const empty = [];
+  for (const f of FILES) for (let r = 1; r <= 8; r++) if (!game.get(f + r)) empty.push(f + r);
+  if (!empty.length) return;
+  tile = empty[Math.floor(Math.random() * empty.length)];
+  tileEverAppeared = true;
+  addNotice(`🃏 A Blackjack Tile appeared on ${tile}!`);
+}
+
+// Runs after every move (player's or bot's). Returns false if the game was
+// reset meanwhile.
+async function afterMove(move) {
+  const token = searchToken;
+  if (tile && move.to === tile) {
+    tile = null;
+    busy = true;
+    render();
+    try {
+      await blackjackTile(move.to, token);
+    } finally {
+      if (token === searchToken) busy = false;
+    }
+    if (token !== searchToken) return false;
+  }
+  maybeSpawnTile();
+  recordPosition();
+  render();
+  return true;
+}
+
+async function blackjackTile(sq, token) {
+  const piece = game.get(sq);
+  const who = pieceName(sq);
+  if (piece.type === 'k') {
+    addNotice(`🃏 ${who} stepped on the Blackjack Tile – kings don't gamble.`);
+    return;
+  }
+  if (vanishingExposesKing(sq)) {
+    addNotice(`🃏 ${who} can't gamble – it's shielding its king.`);
+    return;
+  }
+  const targets = bjTargets(sq, piece.color);
+  if (!targets.length) {
+    addNotice(`🃏 ${who} hit the Blackjack Tile, but there's no one in range to challenge.`);
+    return;
+  }
+
+  const target = piece.color === playerColor
+    ? await pickTarget(sq, targets)
+    : botPickTarget(sq, targets);
+  if (token !== searchToken) return;
+  if (!target) {
+    addNotice(`🃏 ${who} walked past the Blackjack Tile without a challenge.`);
+    return;
+  }
+
+  const challenger = { sq, piece, name: pieceName(sq) };
+  const defender = { sq: target, piece: game.get(target), name: pieceName(target) };
+  const result = await playDuel(challenger, defender, token);
+  if (!result || token !== searchToken) return;
+
+  const loser = result.winner === 'challenger' ? defender : challenger;
+  const winner = loser === defender ? challenger : defender;
+  game.remove(loser.sq);
+  frozen.delete(loser.sq);
+  sanList[sanList.length - 1] += ' 🃏';
+  addNotice(`🃏 ${winner.name} beat ${loser.name} ${result.score} at blackjack – the ${NAMES[loser.piece.type]} vanished!`);
+}
+
+function botPickTarget(sq, targets) {
+  const mine = VALUE[game.get(sq).type];
+  const ranked = targets
+    .map((t) => ({ t, v: VALUE[game.get(t).type] + Math.random() }))
+    .sort((a, b) => b.v - a.v);
+  const best = ranked[0];
+  // King Midas always gambles; Stockfish only bets on targets worth as much as itself
+  if (botId === 'midas' || best.v >= mine) return best.t;
+  return null;
+}
+
+// --- choosing a target (player) ---
+const bjPickEl = document.getElementById('bjPick');
+let pickMode = null; // { from, targets: Set, resolve }
+
+function pickTarget(from, targets) {
+  return new Promise((resolve) => {
+    pickMode = { from, targets: new Set(targets), resolve };
+    bjPickEl.hidden = false;
+    render();
+  });
+}
+
+function finishPick(sq) {
+  if (!pickMode) return;
+  const { resolve } = pickMode;
+  pickMode = null;
+  bjPickEl.hidden = true;
+  render();
+  resolve(sq);
+}
+document.getElementById('bjSkip').addEventListener('click', () => finishPick(null));
+
+// --- the duel ---
+const bjEl = document.getElementById('bj');
+const bjUI = {
+  title: document.getElementById('bjTitle'),
+  score: document.getElementById('bjScore'),
+  themLabel: document.getElementById('bjThemLabel'),
+  themCards: document.getElementById('bjThemCards'),
+  youLabel: document.getElementById('bjYouLabel'),
+  youCards: document.getElementById('bjYouCards'),
+  msg: document.getElementById('bjMsg'),
+  hit: document.getElementById('bjHit'),
+  stand: document.getElementById('bjStand'),
+  next: document.getElementById('bjNext'),
+};
+let bjWaiting = null; // resolve() of the button the player is waiting on
+
+function showButtons(...btns) {
+  for (const b of [bjUI.hit, bjUI.stand, bjUI.next]) b.hidden = !btns.includes(b);
+}
+
+function waitForButton(...btns) {
+  return new Promise((resolve) => {
+    bjWaiting = resolve;
+    showButtons(...btns);
+  });
+}
+for (const [btn, value] of [[bjUI.hit, 'hit'], [bjUI.stand, 'stand'], [bjUI.next, 'next']]) {
+  btn.addEventListener('click', () => {
+    const r = bjWaiting;
+    bjWaiting = null;
+    if (r) r(value);
+  });
+}
+
+function abortBlackjack() {
+  busy = false;
+  if (pickMode) finishPick(null);
+  bjEl.hidden = true;
+  if (bjWaiting) { const r = bjWaiting; bjWaiting = null; r('abort'); }
+}
+
+function cardEl(card, hidden = false) {
+  const d = document.createElement('div');
+  if (hidden) { d.className = 'card back'; return d; }
+  d.className = 'card' + (isRed(card) ? ' red' : '');
+  d.innerHTML = `<span>${card.rank}</span><span>${card.suit}</span>`;
+  return d;
+}
+
+function drawDuel(duel) {
+  const { you, them, hands, hideThemHole, score } = duel;
+  bjUI.score.textContent = `You ${score.you} – ${score.them} ${BOTS[botId].name.replace(' 👑', '')}   (first to 3)`;
+  for (const [side, labelEl, cardsEl, hideHole] of [
+    ['them', bjUI.themLabel, bjUI.themCards, hideThemHole],
+    ['you', bjUI.youLabel, bjUI.youCards, false],
+  ]) {
+    const who = side === 'you' ? you : them;
+    labelEl.innerHTML = '';
+    const icon = document.createElement('span');
+    icon.className = 'bj-piece';
+    icon.appendChild(pieceEl(who.piece.color, who.piece.type));
+    labelEl.appendChild(icon);
+    const total = hideHole ? '?' : handValue(hands[side]);
+    labelEl.appendChild(document.createTextNode(` ${who.name} – ${total}`));
+    // Only newly dealt cards get the deal animation
+    const prev = Number(cardsEl.dataset.count || 0) <= hands[side].length ? Number(cardsEl.dataset.count || 0) : 0;
+    cardsEl.innerHTML = '';
+    hands[side].forEach((c, i) => {
+      const el = cardEl(c, hideHole && i === 1);
+      if (i >= prev) el.classList.add('deal');
+      cardsEl.appendChild(el);
+    });
+    cardsEl.dataset.count = hands[side].length;
+  }
+}
+
+// Plays the duel. Returns { winner: 'challenger'|'defender', score: '3–1' } or null if aborted.
+async function playDuel(challenger, defender, token) {
+  const youAreChallenger = challenger.piece.color === playerColor;
+  const you = youAreChallenger ? challenger : defender;
+  const them = youAreChallenger ? defender : challenger;
+  const score = { you: 0, them: 0 };
+  const aborted = () => token !== searchToken;
+
+  bjUI.title.textContent = `🃏 ${challenger.name} challenges ${defender.name}!`;
+  bjEl.hidden = false;
+
+  for (let round = 1; score.you < 3 && score.them < 3; round++) {
+    const deck = newDeck();
+    const hands = { you: [deck.pop(), deck.pop()], them: [deck.pop(), deck.pop()] };
+    // Challenger acts first in odd rounds, defender in even rounds
+    const first = (round % 2 === 1) === youAreChallenger ? 'you' : 'them';
+    const second = first === 'you' ? 'them' : 'you';
+    const duel = { you, them, hands, score, hideThemHole: first === 'you' };
+    bjUI.youCards.dataset.count = 0;
+    bjUI.themCards.dataset.count = 0;
+    const say = (m) => { bjUI.msg.textContent = m; };
+
+    const takeTurn = async (side, opponentTotal) => {
+      if (side === 'you') {
+        while (handValue(hands.you) < 21) {
+          say(`Round ${round}: your turn – hit or stand?`);
+          drawDuel(duel);
+          const choice = await waitForButton(bjUI.hit, bjUI.stand);
+          if (choice === 'abort' || aborted()) return false;
+          if (choice === 'stand') break;
+          hands.you.push(deck.pop());
+        }
+      } else {
+        duel.hideThemHole = false;
+        say(`Round ${round}: ${them.name} is playing…`);
+        drawDuel(duel);
+        showButtons(); // nothing to click while the bot plays
+        await sleep(700);
+        while (botShouldHit(handValue(hands.them), opponentTotal)) {
+          hands.them.push(deck.pop());
+          drawDuel(duel);
+          await sleep(650);
+          if (aborted()) return false;
+        }
+      }
+      drawDuel(duel);
+      return true;
+    };
+
+    if (!(await takeTurn(first, null))) return null;
+    const firstTotal = handValue(hands[first]);
+    if (firstTotal <= 21) {
+      if (!(await takeTurn(second, firstTotal))) return null;
+    }
+    duel.hideThemHole = false;
+
+    const y = handValue(hands.you);
+    const t = handValue(hands.them);
+    let result;
+    if (y > 21) { score.them++; result = `You bust with ${y}!`; }
+    else if (t > 21) { score.you++; result = `${them.name} busts with ${t}!`; }
+    else if (y > t) { score.you++; result = `You win the round, ${y} vs ${t}.`; }
+    else if (t > y) { score.them++; result = `${them.name} wins the round, ${t} vs ${y}.`; }
+    else result = `Push – ${y} each. Replay!`;
+    drawDuel(duel);
+
+    const over = score.you >= 3 || score.them >= 3;
+    if (over) {
+      const youWon = score.you >= 3;
+      const loser = youWon ? them : you;
+      result += youWon
+        ? ` You win the duel! ${loser.name} vanishes.`
+        : ` You lose the duel… ${loser.name} vanishes.`;
+    }
+    say(result);
+    bjUI.next.textContent = over ? 'Continue' : 'Next round';
+    const choice = await waitForButton(bjUI.next);
+    if (choice === 'abort' || aborted()) return null;
+  }
+
+  bjEl.hidden = true;
+  const youWon = score.you >= 3;
+  const winner = youWon === youAreChallenger ? 'challenger' : 'defender';
+  const hi = Math.max(score.you, score.them);
+  const lo = Math.min(score.you, score.them);
+  return { winner, score: `${hi}–${lo}` };
+}
+
 // ---------- Buttons ----------
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
 botSel.addEventListener('change', newGame);
 
-document.getElementById('undo').addEventListener('click', () => {
+const undoBtn = document.getElementById('undo');
+undoBtn.addEventListener('click', () => {
+  if (busy) return; // finish the blackjack duel first
   hidePromotion();
   cancelSearch();
   // Undo back to the player's turn (usually your move + the bot's reply)
   undoMove();
   if (game.turn() !== playerColor) undoMove();
-  const hist = game.history({ verbose: true });
-  const prev = hist[hist.length - 1];
-  lastMove = prev ? { from: prev.from, to: prev.to } : null;
   selected = null;
   notice = '';
   render();
@@ -562,9 +930,15 @@ document.getElementById('flip').addEventListener('click', () => {
 function newGame() {
   hidePromotion();
   cancelSearch();
+  abortBlackjack();
   game.reset();
   frozen = new Map();
-  frozenStack.length = 0;
+  history = [];
+  sanList = [];
+  positionCounts = new Map();
+  recordPosition();
+  tile = null;
+  tileEverAppeared = false;
   playerColor = colorSel.value;
   botId = botSel.value;
   orientation = playerColor;
@@ -577,5 +951,12 @@ function newGame() {
   maybeEngineMove();
 }
 
+bjToggle.addEventListener('change', () => {
+  try { localStorage.setItem('bjTile', bjToggle.checked ? '1' : '0'); } catch {}
+  if (!bjToggle.checked && tile) { tile = null; render(); }
+});
+try { bjToggle.checked = localStorage.getItem('bjTile') !== '0'; } catch {}
+
+recordPosition();
 renderBotCard();
 render();

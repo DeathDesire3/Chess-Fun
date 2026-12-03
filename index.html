@@ -43,6 +43,9 @@
           <option value="fantasy">Fantasy (pixel)</option>
         </select>
       </label>
+      <label title="A random tile; step on it to challenge a nearby enemy piece to blackjack">
+        <input type="checkbox" id="bjToggle" checked /> Blackjack tile 🃏
+      </label>
       <button id="newGame">New game</button>
       <button id="undo">Undo</button>
       <button id="flip">Flip board</button>
@@ -58,6 +61,26 @@
             <button id="promoCancel" class="promo-cancel">Cancel</button>
           </div>
         </div>
+        <div id="bj" class="promo" hidden>
+          <div class="bj-box">
+            <h3 id="bjTitle"></h3>
+            <p id="bjScore" class="bj-score"></p>
+            <div class="bj-hand">
+              <div id="bjThemLabel" class="bj-label"></div>
+              <div id="bjThemCards" class="bj-cards"></div>
+            </div>
+            <div class="bj-hand">
+              <div id="bjYouLabel" class="bj-label"></div>
+              <div id="bjYouCards" class="bj-cards"></div>
+            </div>
+            <p id="bjMsg" class="bj-msg"></p>
+            <div class="bj-actions">
+              <button id="bjHit">Hit</button>
+              <button id="bjStand">Stand</button>
+              <button id="bjNext" hidden>Next round</button>
+            </div>
+          </div>
+        </div>
       </div>
       <aside class="side">
         <div class="bot-card">
@@ -66,6 +89,11 @@
         </div>
         <p id="status" class="status">Loading…</p>
         <p id="notice" class="notice" hidden></p>
+        <div id="bjPick" class="notice bj-pick" hidden>
+          🃏 <b>Blackjack Tile!</b> Click a glowing enemy piece within 2 squares to challenge it
+          (first to 3 hands, loser vanishes) – or
+          <button id="bjSkip">Skip</button>
+        </div>
         <ol id="moves" class="moves"></ol>
       </aside>
     </div>

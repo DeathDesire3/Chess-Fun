@@ -53,6 +53,17 @@ Limit: it's one reply deep. Further ahead, Stockfish assumes gold pieces can mov
 - Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
 - Pick an **Opponent**, **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
 
+## Blackjack Tile 🃏
+
+A green **♠21** tile can appear on a random empty square (toggle it with the *Blackjack tile* checkbox):
+
+- After every move there's a **10%** chance it appears. Once one has appeared in a game, the chance drops to **0.5%** per move. Only one tile is on the board at a time.
+- The piece that steps on it may **challenge an enemy piece within 2 squares** (the 5×5 area around the tile) – or skip. The tile is used up either way.
+- The duel is head-to-head blackjack, **first to 3 hands**. The challenger acts first in odd rounds, the defender in even rounds; the one acting second sees the first player's total (the first player only sees one of their cards until then). Bust loses the hand, ties are replayed.
+- **The losing piece vanishes** from the board.
+- **Kings don't gamble** (they can't challenge or be challenged), and a piece that's shielding its own king from check can't take the bet.
+- The bots: King Midas always gambles on the most valuable target (and likes moving onto the tile); Stockfish only challenges pieces worth at least as much as its own.
+
 ## Piece sets
 
 Pick under **Pieces** (remembered in your browser):
