@@ -53,6 +53,17 @@ Limit: it's one reply deep. Further ahead, Stockfish assumes gold pieces can mov
 - Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
 - Pick an **Opponent**, **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
 
+## Abilities
+
+You and the bot each get the same charges every game (see the **Abilities** panel):
+
+- **🧠 Extreme Thinking Boost ×3** – full-strength Stockfish scans the top 10 moves and shows you **3 of them at random** as purple arrows, all the same colour – you never learn which one is best (or if the best is even among them). Lasts for that turn.
+  *Bot version:* it plays one move at full strength with a long, deep think. It uses it when it's in check or losing, and occasionally at random.
+- **✋ Touch Me Magnus Carlsen ×1** – touch-move! Touch one of your opponent's pieces: on their next turn **they must move that piece**. If it's captured, vanishes, is gold, or simply has no legal move, the curse fizzles.
+  *Bot version:* after its move it runs one search of *your* position, works out which of your pieces would hurt you most to be forced to move, and only uses it when that costs you a lot (≥2 pawns for Stockfish, ≥1 for the reckless King Midas). Not in the opening.
+
+Using an ability doesn't use up your move. Undo rewinds to the start of your turn, so it also refunds abilities used that turn.
+
 ## Blackjack Tile 🃏
 
 A green **♠21** tile can appear on a random empty square (toggle it with the *Blackjack tile* checkbox):

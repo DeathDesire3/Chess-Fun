@@ -55,6 +55,25 @@ let sanList = [];
 let positionCounts = new Map();
 let history = [];
 
+// Special abilities – both sides get the same charges each game.
+//  🧠 Extreme Thinking Boost: player sees 3 random moves from Stockfish's top 10
+//     (unranked); the bot instead plays one move at full strength.
+//  ✋ Touch Me Magnus Carlsen: touch an enemy piece – touch-move! They must move
+//     that piece on their next turn (fizzles if it can't move).
+const ABILITY_CHARGES = { boost: 3, touch: 1 };
+const freshCharges = () => ({ w: { ...ABILITY_CHARGES }, b: { ...ABILITY_CHARGES } });
+let charges = freshCharges();
+let forced = null;        // { sq, color }: that side must move the piece on sq next turn
+let boostHints = null;    // moves (lan) shown to the player by Extreme Thinking Boost
+let touchMode = false;    // player is choosing an enemy piece to touch
+let abilityBusy = false;  // player's Thinking Boost search is running
+let lastBotEval = 0;      // bot's last evaluation (its point of view), for using Boost
+let turnSnap = null;      // state at the start of the player's turn (so Undo refunds abilities)
+
+function markPlayerTurn() {
+  turnSnap = game.turn() === playerColor ? snapshot() : null;
+}
+
 // Solid glyphs for both sides (coloured with CSS). ︎ stops emoji rendering.
 const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
 const NAMES = { k: 'King', q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight', p: 'Pawn' };
@@ -96,7 +115,28 @@ function isMoveAllowed(m, gold = frozen) {
 }
 
 function legalMoves(opts = {}) {
-  return game.moves({ ...opts, verbose: true }).filter((m) => isMoveAllowed(m));
+  const all = game.moves({ verbose: true }).filter((m) => isMoveAllowed(m));
+  let moves = all;
+  // ✋ Touch-move curse: only the touched piece may move (if it can)
+  if (forced && forced.color === game.turn() && all.some((m) => m.from === forced.sq)) {
+    moves = all.filter((m) => m.from === forced.sq);
+  }
+  return opts.square ? moves.filter((m) => m.from === opts.square) : moves;
+}
+
+// Square of the piece `color` is forced to move right now, or null
+function forcedPieceFor(color) {
+  if (!forced || forced.color !== color || game.turn() !== color) return null;
+  const all = game.moves({ verbose: true }).filter((m) => isMoveAllowed(m));
+  return all.some((m) => m.from === forced.sq) ? forced.sq : null;
+}
+
+// A curse that can't be obeyed (piece captured / vanished / stuck) fizzles
+function checkForcedFizzle(color) {
+  if (forced && forced.color === color && game.turn() === color && !forcedPieceFor(color)) {
+    addNotice(`✋ The touch-move curse on ${color === playerColor ? 'you' : botShortName()} fizzled – that piece can't move.`);
+    forced = null;
+  }
 }
 
 // The two squares diagonally in front of a pawn standing on `sq`
@@ -140,6 +180,8 @@ function snapshot() {
     lastMove,
     sanLen: sanList.length,
     positionCounts: new Map(positionCounts),
+    charges: structuredClone(charges),
+    forced,
   };
 }
 
@@ -151,16 +193,23 @@ function restore(snap) {
   lastMove = snap.lastMove;
   sanList.length = snap.sanLen;
   positionCounts = snap.positionCounts;
+  charges = structuredClone(snap.charges);
+  forced = snap.forced;
+  boostHints = null;
 }
 
 // Play a move and apply the Golden Touch rule. Returns the chess.js move.
 function doMove(input) {
-  const snap = snapshot();
+  // For the player's move, save the state from the start of their turn, so
+  // Undo also takes back abilities used this turn
+  const snap = game.turn() === playerColor && turnSnap && turnSnap.fen === game.fen() ? turnSnap : snapshot();
+  turnSnap = null;
   const move = game.move(input);
   if (!move) return null;
   history.push(snap);
   sanList.push(move.san);
-  if (move.color === playerColor) notice = '';
+  if (move.color === playerColor) { notice = ''; boostHints = null; }
+  if (forced && forced.color === move.color) forced = null; // curse obeyed
 
   // A captured gold piece is gone
   frozen.delete(move.to);
@@ -263,16 +312,80 @@ async function maybeEngineMove() {
   render();
 
   const token = searchToken;
+  checkForcedFizzle(botColor());
+  const cursed = forcedPieceFor(botColor());
   const allowed = legalMoves();
+  const restricted = allowed.length < game.moves().length; // gold pieces / touch-move
+  const boosted = botMaybeBoost();
   const uci = botId === 'midas'
-    ? await midasThink(game.fen(), allowed, token)
-    : await stockfishThink(game.fen(), allowed);
+    ? await midasThink(game.fen(), allowed, token, { boosted, restricted })
+    : await stockfishThink(game.fen(), allowed, { boosted, restricted });
   if (token !== searchToken) return; // New game / Undo happened meanwhile
 
   thinking = false;
   const move = uci && doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+  if (move && boosted) addNotice(`🧠 ${botShortName()} used Extreme Thinking Boost and played ${move.san}.`);
+  if (move && cursed) addNotice(`✋ Touch-move! ${botShortName()} had to move its ${NAMES[move.piece]}.`);
   render();
-  if (move) await afterMove(move); // Blackjack Tile + tile spawning
+  if (!move) return;
+  if (!(await afterMove(move))) return; // Blackjack Tile + tile spawning
+  await botMaybeTouch(token);
+  if (token === searchToken) markPlayerTurn();
+}
+
+const botShortName = () => BOTS[botId].name.replace(' 👑', '');
+
+// 🧠 Bot uses Extreme Thinking Boost when in trouble (or now and then)
+function botMaybeBoost() {
+  const c = charges[botColor()];
+  if (!c.boost) return false;
+  const want = game.inCheck() || lastBotEval < -120 || (sanList.length >= 10 && Math.random() < 0.08);
+  if (!want) return false;
+  c.boost--;
+  thinkingText = `🧠 ${botShortName()} activates Extreme Thinking Boost…`;
+  render();
+  return true;
+}
+
+// ✋ Bot uses Touch Me Magnus Carlsen on the piece you'd least like to be forced to move
+async function botMaybeTouch(token) {
+  const me = botColor();
+  if (!charges[me].touch || forced || game.turn() !== playerColor || gameOverState()) return;
+  if (sanList.length < 12) return; // not in the opening
+  const allowed = legalMoves();
+  const pieces = [...new Set(allowed.map((m) => m.from))];
+  if (pieces.length < 2) return;
+
+  thinking = true;
+  thinkingText = `✋ ${botShortName()} is eyeing your pieces…`;
+  render();
+  // One search of YOUR position: scores for your best ~24 moves (your point of view)
+  const res = await runSearch(game.fen(), withSearchMoves('go depth 8 movetime 500', allowed), {
+    multipv: Math.min(24, allowed.length),
+    contempt: 0,
+  });
+  if (token !== searchToken) return;
+  thinking = false;
+
+  const lines = [...res.pv.values()];
+  if (!lines.length) return render();
+  // Moves that didn't make the list are worse than the worst listed one
+  const floor = Math.min(...lines.map((l) => l.score)) - (lines.length < allowed.length ? 50 : 0);
+  const bestOverall = Math.max(...lines.map((l) => l.score));
+  let target = null;
+  for (const sq of pieces) {
+    const own = lines.filter((l) => l.move.slice(0, 2) === sq).map((l) => l.score);
+    const best = own.length ? Math.max(...own) : floor;
+    if (!target || best < target.best) target = { sq, best };
+  }
+  // Only worth it if forcing that piece costs you a lot
+  const threshold = botId === 'midas' ? 100 : 200;
+  if (target && game.get(target.sq) && bestOverall - target.best >= threshold) {
+    charges[me].touch--;
+    forced = { sq: target.sq, color: playerColor };
+    addNotice(`✋ ${botShortName()} used Touch Me Magnus Carlsen on your ${NAMES[game.get(target.sq).type]} (${target.sq}). Touch-move – you must move it this turn!`);
+  }
+  render();
 }
 
 function cancelSearch() {
@@ -281,10 +394,11 @@ function cancelSearch() {
   thinking = false;
 }
 
-async function stockfishThink(fen, allowed) {
-  let go = `go movetime ${moveTimeMs()}`;
-  if (frozen.size > 0) go = withSearchMoves(go, allowed);
-  const { bestmove } = await runSearch(fen, go, { skill: Number(levelSel.value) });
+async function stockfishThink(fen, allowed, { boosted = false, restricted = false } = {}) {
+  let go = boosted ? 'go depth 14 movetime 3000' : `go movetime ${moveTimeMs()}`;
+  if (restricted) go = withSearchMoves(go, allowed);
+  const { bestmove, pv } = await runSearch(fen, go, { skill: boosted ? 20 : Number(levelSel.value) });
+  if (pv.get(1)) lastBotEval = pv.get(1).score;
   if (allowed.some((m) => m.lan === bestmove)) return bestmove;
   return allowed.length ? allowed[Math.floor(Math.random() * allowed.length)].lan : null;
 }
@@ -294,15 +408,15 @@ function goldSquaresAfter(board, m) {
   return forwardDiagonals(m.to, m.color).filter((sq) => board.get(sq));
 }
 
-async function midasThink(fen, allowed, token) {
+async function midasThink(fen, allowed, token, { boosted = false, restricted = false } = {}) {
   if (allowed.length === 0) return null;
-  const skill = Number(levelSel.value);
-  const depth = 3 + Math.round(skill / 3);
-  const time = moveTimeMs();
+  const skill = boosted ? 20 : Number(levelSel.value);
+  const depth = boosted ? 14 : 3 + Math.round(skill / 3);
+  const time = boosted ? 3000 : moveTimeMs();
 
-  // 1) Normal search: Stockfish's top 6 candidate moves (gold pieces excluded)
+  // 1) Normal search: Stockfish's top 6 candidate moves (gold / touch-move respected)
   let go = `go depth ${depth} movetime ${time}`;
-  if (frozen.size > 0) go = withSearchMoves(go, allowed);
+  if (restricted) go = withSearchMoves(go, allowed);
   const first = await runSearch(fen, go, { multipv: 6, contempt: 100 });
   if (token !== searchToken) return null;
 
@@ -334,7 +448,7 @@ async function midasThink(fen, allowed, token) {
     if (replies.length === 0) {
       score = g.after.inCheck() ? 29000 : 0; // frozen into checkmate / no moves
     } else {
-      const goV = withSearchMoves(`go depth ${depth} movetime ${Math.round(time * 0.6)}`, replies);
+      const goV = withSearchMoves(`go depth ${depth} movetime ${Math.min(1200, Math.round(time * 0.6))}`, replies);
       const res = await runSearch(g.after.fen(), goV, { multipv: 1, contempt: 0 });
       if (token !== searchToken) return null;
       const best = res.pv.get(1);
@@ -347,6 +461,7 @@ async function midasThink(fen, allowed, token) {
 
   // 3) Pick the most aggressive good move
   const noise = (20 - skill) * 8; // weaker levels = sloppier
+  if (scores.size) lastBotEval = Math.max(...scores.values());
   let best = null;
   for (const [lan, score] of scores) {
     const m = byLan.get(lan);
@@ -429,6 +544,8 @@ function render() {
       if (sq === kingInCheck) div.classList.add('check');
       if (frozen.has(sq)) div.classList.add('golden');
       if (sq === tile) div.classList.add('bj-tile');
+      if (forced && sq === forced.sq && game.get(sq)?.color === forced.color) div.classList.add('touched');
+      if (touchMode && touchTargets().includes(sq)) div.classList.add('touch-target');
       if (pickMode) {
         if (chebyshev(sq, pickMode.from) <= 2) div.classList.add('bj-range');
         if (pickMode.targets.has(sq)) div.classList.add('bj-target');
@@ -450,8 +567,31 @@ function render() {
       boardEl.appendChild(div);
     }
   }
+  drawArrows();
   renderMoves();
   updateStatus();
+}
+
+// 🧠 Thinking Boost arrows (all the same colour – no ranking given away)
+const arrowsEl = document.getElementById('arrows');
+function drawArrows() {
+  if (!boostHints || game.turn() !== playerColor) { arrowsEl.innerHTML = ''; return; }
+  const pos = (sq) => {
+    const f = FILES.indexOf(sq[0]);
+    const r = Number(sq[1]);
+    return orientation === 'w' ? [f + 0.5, 8 - r + 0.5] : [7 - f + 0.5, r - 1 + 0.5];
+  };
+  let svg = '<defs><marker id="ah" viewBox="0 0 10 10" refX="3" refY="5" markerWidth="3" ' +
+    'markerHeight="3" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#a855f7"/></marker></defs>';
+  for (const lan of boostHints) {
+    const [x1, y1] = pos(lan.slice(0, 2));
+    const [x2, y2] = pos(lan.slice(2, 4));
+    const len = Math.hypot(x2 - x1, y2 - y1);
+    const k = (len - 0.35) / len;
+    svg += `<line x1="${x1}" y1="${y1}" x2="${x1 + (x2 - x1) * k}" y2="${y1 + (y2 - y1) * k}" ` +
+      'stroke="#a855f7" stroke-width="0.15" stroke-linecap="round" opacity="0.85" marker-end="url(#ah)"/>';
+  }
+  arrowsEl.innerHTML = svg;
 }
 
 function coord(kind, text) {
@@ -495,6 +635,11 @@ function updateStatus() {
     text = 'Draw (50-move rule).';
   } else if (busy) {
     text = '🃏 Blackjack!';
+  } else if (abilityBusy) {
+    text = '🧠 Extreme Thinking… scanning the top 10 moves';
+  } else if (game.turn() === playerColor && forcedPieceFor(playerColor)) {
+    const sq = forcedPieceFor(playerColor);
+    text = `Your move – touch-move! You must move your ${NAMES[game.get(sq).type]} (${sq}).`;
   } else if (game.turn() === playerColor) {
     text = game.inCheck() ? 'Your move – you are in check!' : 'Your move.';
   } else {
@@ -502,6 +647,7 @@ function updateStatus() {
   }
   statusEl.textContent = text;
   document.getElementById('undo').disabled = busy;
+  renderAbilities();
   noticeEl.textContent = notice;
   noticeEl.hidden = !notice;
 }
@@ -523,13 +669,23 @@ boardEl.addEventListener('click', (e) => {
     return;
   }
 
-  if (!engineReady || thinking || busy || gameOverState() || game.turn() !== playerColor) return;
+  // Choosing an enemy piece for Touch Me Magnus Carlsen
+  if (touchMode) {
+    if (touchTargets().includes(sq)) finishTouch(sq);
+    return;
+  }
+
+  if (!engineReady || thinking || busy || abilityBusy || gameOverState() || game.turn() !== playerColor) return;
 
   const piece = game.get(sq);
+  const mustMove = forcedPieceFor(playerColor);
 
-  // Clicking one of your own pieces selects it (unless it's gold)
+  // Clicking one of your own pieces selects it (unless it's gold / touch-move says no)
   if (piece && piece.color === playerColor) {
-    if (frozen.has(sq)) {
+    if (mustMove && sq !== mustMove) {
+      selected = null;
+      notice = `✋ Touch-move! You have to move your ${NAMES[game.get(mustMove).type]} on ${mustMove}.`;
+    } else if (frozen.has(sq)) {
       selected = null;
       notice = `Your ${NAMES[piece.type]} on ${sq} is solid gold – it can't move this turn.`;
     } else {
@@ -897,6 +1053,88 @@ async function playDuel(challenger, defender, token) {
   return { winner, score: `${hi}–${lo}` };
 }
 
+
+// ---------- Special abilities (player side) ----------
+const abBoost = document.getElementById('abBoost');
+const abTouch = document.getElementById('abTouch');
+const touchPickEl = document.getElementById('touchPick');
+
+function canUseAbility() {
+  return engineReady && !thinking && !busy && !abilityBusy && !touchMode && !pickMode &&
+    game.turn() === playerColor && !gameOverState();
+}
+
+function renderAbilities() {
+  const mine = charges[playerColor];
+  const bot = charges[botColor()];
+  document.getElementById('abBoostN').textContent = `×${mine.boost}`;
+  document.getElementById('abTouchN').textContent = `×${mine.touch}`;
+  const ok = canUseAbility();
+  abBoost.disabled = !ok || !mine.boost || !!boostHints;
+  abTouch.disabled = !ok || !mine.touch || !!(forced && forced.color === botColor());
+  document.getElementById('abBot').textContent =
+    `${botShortName()} has: 🧠 ×${bot.boost}   ✋ ×${bot.touch}`;
+}
+
+// 🧠 Extreme Thinking Boost: 3 random moves out of Stockfish's top 10, unranked
+abBoost.addEventListener('click', async () => {
+  if (!canUseAbility() || !charges[playerColor].boost || boostHints) return;
+  const allowed = legalMoves();
+  if (!allowed.length) return;
+  const token = searchToken;
+  charges[playerColor].boost--;
+  selected = null;
+  abilityBusy = true;
+  render();
+  const res = await runSearch(game.fen(), withSearchMoves('go depth 12 movetime 1500', allowed), {
+    multipv: Math.min(10, allowed.length),
+    contempt: 0,
+  });
+  if (token !== searchToken) return;
+  abilityBusy = false;
+  const top = [...res.pv.values()].map((l) => l.move).filter((lan) => allowed.some((m) => m.lan === lan));
+  for (let i = top.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [top[i], top[j]] = [top[j], top[i]];
+  }
+  boostHints = top.slice(0, 3);
+  const sans = boostHints.map((lan) => allowed.find((m) => m.lan === lan).san);
+  addNotice(`🧠 Extreme Thinking Boost: ${sans.join(', ')} are among the top ${Math.min(10, allowed.length)} moves (in no particular order).`);
+  render();
+});
+
+// ✋ Touch Me Magnus Carlsen: pick an enemy piece; it must move next turn
+function touchTargets() {
+  const out = [];
+  for (const row of game.board()) {
+    for (const p of row) {
+      // gold pieces will still be frozen on their next turn, so they're no use
+      if (p && p.color === botColor() && !frozen.has(p.square)) out.push(p.square);
+    }
+  }
+  return out;
+}
+
+abTouch.addEventListener('click', () => {
+  if (!canUseAbility() || !charges[playerColor].touch) return;
+  selected = null;
+  touchMode = true;
+  touchPickEl.hidden = false;
+  render();
+});
+
+function finishTouch(sq) {
+  touchMode = false;
+  touchPickEl.hidden = true;
+  if (sq) {
+    charges[playerColor].touch--;
+    forced = { sq, color: botColor() };
+    addNotice(`✋ Touch Me Magnus Carlsen! You touched ${botShortName()}'s ${NAMES[game.get(sq).type]} (${sq}) – touch-move, it must move that piece next turn.`);
+  }
+  render();
+}
+document.getElementById('touchCancel').addEventListener('click', () => finishTouch(null));
+
 // ---------- Buttons ----------
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
@@ -906,10 +1144,13 @@ const undoBtn = document.getElementById('undo');
 undoBtn.addEventListener('click', () => {
   if (busy) return; // finish the blackjack duel first
   hidePromotion();
+  if (touchMode) finishTouch(null);
+  abilityBusy = false;
   cancelSearch();
   // Undo back to the player's turn (usually your move + the bot's reply)
   undoMove();
   if (game.turn() !== playerColor) undoMove();
+  markPlayerTurn();
   selected = null;
   notice = '';
   render();
@@ -939,6 +1180,12 @@ function newGame() {
   recordPosition();
   tile = null;
   tileEverAppeared = false;
+  charges = freshCharges();
+  forced = null;
+  boostHints = null;
+  abilityBusy = false;
+  lastBotEval = 0;
+  if (touchMode) finishTouch(null);
   playerColor = colorSel.value;
   botId = botSel.value;
   orientation = playerColor;
@@ -947,6 +1194,7 @@ function newGame() {
   notice = '';
   renderBotCard();
   if (engineReady) engineChain = engineChain.then(() => engine.postMessage('ucinewgame'));
+  markPlayerTurn();
   render();
   maybeEngineMove();
 }
@@ -958,5 +1206,6 @@ bjToggle.addEventListener('change', () => {
 try { bjToggle.checked = localStorage.getItem('bjTile') !== '0'; } catch {}
 
 recordPosition();
+markPlayerTurn();
 renderBotCard();
 render();

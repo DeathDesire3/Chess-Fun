@@ -54,6 +54,7 @@
     <div class="game">
       <div class="board-wrap">
         <div id="board" class="board" aria-label="Chess board"></div>
+        <svg id="arrows" class="arrows" viewBox="0 0 8 8" preserveAspectRatio="none"></svg>
         <div id="promo" class="promo" hidden>
           <div class="promo-box">
             <p>Promote to:</p>
@@ -87,8 +88,23 @@
           <h2 id="botName">Stockfish</h2>
           <p id="botDesc"></p>
         </div>
+        <div class="abilities">
+          <h2>Abilities</h2>
+          <button id="abBoost" class="ability" title="Stockfish scans the top 10 moves and shows you 3 of them at random – you won't know which is best.">
+            🧠 Extreme Thinking Boost <span id="abBoostN" class="charges"></span>
+          </button>
+          <button id="abTouch" class="ability" title="Touch-move! Touch one of the bot's pieces – it must move that piece on its next turn.">
+            ✋ Touch Me Magnus Carlsen <span id="abTouchN" class="charges"></span>
+          </button>
+          <p id="abBot" class="ab-bot"></p>
+        </div>
         <p id="status" class="status">Loading…</p>
         <p id="notice" class="notice" hidden></p>
+        <div id="touchPick" class="notice touch-pick" hidden>
+          ✋ <b>Touch Me Magnus Carlsen!</b> Click one of the bot's pieces – it will have to move
+          that piece next turn.
+          <button id="touchCancel">Cancel</button>
+        </div>
         <div id="bjPick" class="notice bj-pick" hidden>
           🃏 <b>Blackjack Tile!</b> Click a glowing enemy piece within 2 squares to challenge it
           (first to 3 hands, loser vanishes) – or
