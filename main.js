@@ -16,14 +16,27 @@ const botDescEl = document.getElementById('botDesc');
 const BOTS = {
   stockfish: {
     name: 'Stockfish',
-    desc: 'The classic engine. Plays solid, normal chess.',
+    desc: 'The classic engine. Plays solid, normal chess. ' +
+      'Abilities: 🧠 Extreme Thinking Boost ×3, ✋ Touch Me Magnus Carlsen ×1.',
   },
   midas: {
     name: 'King Midas 👑',
     desc:
-      'Plays all-out attack. Golden Touch: when one of his pawns captures, ' +
+      'Plays all-out attack. Golden Touch (passive): when one of his pawns captures, ' +
       'any piece on the two squares diagonally in front of it turns to gold ' +
-      '(his or yours) and is frozen for its next turn.',
+      '(his or yours) and is frozen for its next turn. ' +
+      'Abilities: 🔒 Gilded Cage ×2 – turns one of your pieces to gold for your next turn; ' +
+      '💰 Bribe ×1 – one of your pawns defects to his side.',
+  },
+  brawler: {
+    name: 'The Brawler 🥊',
+    desc:
+      'The best defence is the best offence. Throws everything at your king, happily ' +
+      'sacrificing material to force mistakes – but it is still real chess under the hood. ' +
+      'Rage (passive): every point of material he loses makes him wilder; at 9 his King turns ' +
+      'into a Berserker King that can also leap like a knight. ' +
+      'Abilities: 🗯️ Trash Talk ×3 – clouds part of the board for your next turn; ' +
+      '😤 Taunt ×2 – you must capture something this turn (usually his bait).',
   },
 };
 
@@ -60,9 +73,39 @@ let history = [];
 //     (unranked); the bot instead plays one move at full strength.
 //  ✋ Touch Me Magnus Carlsen: touch an enemy piece – touch-move! They must move
 //     that piece on their next turn (fizzles if it can't move).
-const ABILITY_CHARGES = { boost: 3, touch: 1 };
-const freshCharges = () => ({ w: { ...ABILITY_CHARGES }, b: { ...ABILITY_CHARGES } });
-let charges = freshCharges();
+const ABILITIES = {
+  boost: { icon: '🧠', name: 'Extreme Thinking Boost' },
+  touch: { icon: '✋', name: 'Touch Me Magnus Carlsen' },
+  cage: { icon: '🔒', name: 'Gilded Cage' },
+  bribe: { icon: '💰', name: 'Bribe' },
+  trash: { icon: '🗯️', name: 'Trash Talk' },
+  taunt: { icon: '😤', name: 'Taunt' },
+};
+const PLAYER_CHARGES = { boost: 3, touch: 1 };
+const BOT_CHARGES = {
+  stockfish: { boost: 3, touch: 1 },
+  midas: { cage: 2, bribe: 1 },
+  brawler: { trash: 3, taunt: 2 },
+};
+const freshCharges = () => ({
+  [playerColor]: { ...PLAYER_CHARGES },
+  [botColor()]: { ...BOT_CHARGES[botId] },
+});
+let charges = { w: {}, b: {} }; // filled in by freshCharges() at start / New game
+let fog = null;           // 🗯️ Trash Talk: squares hidden from the player this turn
+let taunted = null;       // 😤 Taunt: colour that must capture this turn (if it can)
+
+// 🔥 The Brawler's passive: Rage grows with every point of material he loses.
+// 3+ fired up, 6+ seeing red, 9+ BERSERKER KING (his king can also leap like a knight).
+const PTS = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const RAGE_STAGES = [
+  { at: 0, name: 'Calm' },
+  { at: 3, name: 'Fired up' },
+  { at: 6, name: 'Seeing red' },
+  { at: 9, name: 'BERSERK' },
+];
+let rage = 0;
+let berserk = false;
 let forced = null;        // { sq, color }: that side must move the piece on sq next turn
 let boostHints = null;    // moves (lan) shown to the player by Extreme Thinking Boost
 let touchMode = false;    // player is choosing an enemy piece to touch
@@ -121,6 +164,10 @@ function legalMoves(opts = {}) {
   if (forced && forced.color === game.turn() && all.some((m) => m.from === forced.sq)) {
     moves = all.filter((m) => m.from === forced.sq);
   }
+  // 😤 Taunt: must capture if any capture is available
+  if (taunted === game.turn() && moves.some((m) => m.captured)) {
+    moves = moves.filter((m) => m.captured);
+  }
   return opts.square ? moves.filter((m) => m.from === opts.square) : moves;
 }
 
@@ -160,7 +207,7 @@ function recordPosition() {
 }
 
 function gameOverState() {
-  if (legalMoves().length === 0) return game.inCheck() ? 'checkmate' : 'stalemate';
+  if (legalMoves().length === 0 && berserkLeaps().length === 0) return game.inCheck() ? 'checkmate' : 'stalemate';
   if ((positionCounts.get(positionKey(game.fen())) || 0) >= 3) return 'threefold';
   if (game.isInsufficientMaterial()) return 'insufficient';
   if (Number(game.fen().split(' ')[4]) >= 100) return 'fifty';
@@ -182,6 +229,10 @@ function snapshot() {
     positionCounts: new Map(positionCounts),
     charges: structuredClone(charges),
     forced,
+    fog: fog ? [...fog] : null,
+    taunted,
+    rage,
+    berserk,
   };
 }
 
@@ -195,6 +246,10 @@ function restore(snap) {
   positionCounts = snap.positionCounts;
   charges = structuredClone(snap.charges);
   forced = snap.forced;
+  fog = snap.fog ? new Set(snap.fog) : null;
+  taunted = snap.taunted;
+  rage = snap.rage;
+  berserk = snap.berserk;
   boostHints = null;
 }
 
@@ -204,12 +259,13 @@ function doMove(input) {
   // Undo also takes back abilities used this turn
   const snap = game.turn() === playerColor && turnSnap && turnSnap.fen === game.fen() ? turnSnap : snapshot();
   turnSnap = null;
-  const move = game.move(input);
+  const move = input.leap ? berserkLeap(input.from, input.to) : game.move(input);
   if (!move) return null;
   history.push(snap);
   sanList.push(move.san);
-  if (move.color === playerColor) { notice = ''; boostHints = null; }
+  if (move.color === playerColor) { notice = ''; boostHints = null; fog = null; }
   if (forced && forced.color === move.color) forced = null; // curse obeyed
+  if (taunted === move.color) taunted = null;
 
   // A captured gold piece is gone
   frozen.delete(move.to);
@@ -308,32 +364,47 @@ async function maybeEngineMove() {
   if (!engineReady || thinking || busy || gameOverState()) return;
   if (game.turn() === playerColor) return;
   thinking = true;
-  thinkingText = botId === 'midas' ? 'King Midas is plotting…' : 'Stockfish is thinking…';
+  thinkingText = {
+    stockfish: 'Stockfish is thinking…',
+    midas: 'King Midas is plotting…',
+    brawler: 'The Brawler is cracking his knuckles…',
+  }[botId];
   render();
 
   const token = searchToken;
   checkForcedFizzle(botColor());
   const cursed = forcedPieceFor(botColor());
   const allowed = legalMoves();
-  const restricted = allowed.length < game.moves().length; // gold pieces / touch-move
-  const boosted = botMaybeBoost();
-  const uci = botId === 'midas'
-    ? await midasThink(game.fen(), allowed, token, { boosted, restricted })
-    : await stockfishThink(game.fen(), allowed, { boosted, restricted });
+  const restricted = allowed.length < game.moves().length; // gold / touch-move / taunt
+  const boosted = botId === 'stockfish' && botMaybeBoost();
+  const think = { stockfish: stockfishThink, midas: midasThink, brawler: brawlerThink }[botId];
+  const uci = await think(game.fen(), allowed, token, { boosted, restricted });
   if (token !== searchToken) return; // New game / Undo happened meanwhile
 
-  thinking = false;
-  const move = uci && doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+  const move = !uci ? null
+    : uci.startsWith('leap:')
+      ? doMove({ leap: true, from: uci.slice(5, 7), to: uci.slice(7, 9) })
+      : doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+  if (move && move.flags === 'z') addNotice(`🪓 The Berserker King leaps to ${move.to}${move.captured ? ` and smashes your ${NAMES[move.captured]}` : ''}!`);
   if (move && boosted) addNotice(`🧠 ${botShortName()} used Extreme Thinking Boost and played ${move.san}.`);
   if (move && cursed) addNotice(`✋ Touch-move! ${botShortName()} had to move its ${NAMES[move.piece]}.`);
+  thinkingText = `${botShortName()} is sizing up the board…`;
   render();
-  if (!move) return;
+  if (!move) { thinking = false; return render(); }
+  // `thinking` stays on until it's really your turn (blocks clicks meanwhile)
   if (!(await afterMove(move))) return; // Blackjack Tile + tile spawning
-  await botMaybeTouch(token);
-  if (token === searchToken) markPlayerTurn();
+
+  // Each bot's own abilities (used after its move, aimed at your coming turn)
+  if (botId === 'stockfish') await botMaybeTouch(token);
+  else if (botId === 'midas') await midasAbilities(token);
+  else await brawlerAbilities(token);
+  if (token !== searchToken) return;
+  thinking = false;
+  markPlayerTurn();
+  render();
 }
 
-const botShortName = () => BOTS[botId].name.replace(' 👑', '');
+const botShortName = () => BOTS[botId].name.replace(/\s*\p{Extended_Pictographic}+\s*$/u, '');
 
 // 🧠 Bot uses Extreme Thinking Boost when in trouble (or now and then)
 function botMaybeBoost() {
@@ -347,44 +418,185 @@ function botMaybeBoost() {
   return true;
 }
 
-// ✋ Bot uses Touch Me Magnus Carlsen on the piece you'd least like to be forced to move
-async function botMaybeTouch(token) {
-  const me = botColor();
-  if (!charges[me].touch || forced || game.turn() !== playerColor || gameOverState()) return;
-  if (sanList.length < 12) return; // not in the opening
+// One search of YOUR position (you to move): scores for your best moves, from
+// your point of view. Used by the bots to aim their abilities.
+async function analysePlayerReplies(token, label) {
   const allowed = legalMoves();
-  const pieces = [...new Set(allowed.map((m) => m.from))];
-  if (pieces.length < 2) return;
-
-  thinking = true;
-  thinkingText = `✋ ${botShortName()} is eyeing your pieces…`;
+  if (allowed.length < 2) return null;
+  thinkingText = label;
   render();
-  // One search of YOUR position: scores for your best ~24 moves (your point of view)
   const res = await runSearch(game.fen(), withSearchMoves('go depth 8 movetime 500', allowed), {
     multipv: Math.min(24, allowed.length),
     contempt: 0,
   });
-  if (token !== searchToken) return;
-  thinking = false;
+  if (token !== searchToken) return null;
+  const lines = [...res.pv.values()].filter((l) => allowed.some((m) => m.lan === l.move));
+  if (!lines.length) return null;
+  return {
+    allowed,
+    lines,
+    pieces: [...new Set(allowed.map((m) => m.from))],
+    bestOverall: Math.max(...lines.map((l) => l.score)),
+    // moves that didn't make the list are worse than the worst listed one
+    floor: Math.min(...lines.map((l) => l.score)) - (lines.length < allowed.length ? 50 : 0),
+  };
+}
 
-  const lines = [...res.pv.values()];
-  if (!lines.length) return render();
-  // Moves that didn't make the list are worse than the worst listed one
-  const floor = Math.min(...lines.map((l) => l.score)) - (lines.length < allowed.length ? 50 : 0);
-  const bestOverall = Math.max(...lines.map((l) => l.score));
+const bestOf = (scores, floor) => (scores.length ? Math.max(...scores) : floor);
+
+// ✋ Stockfish uses Touch Me Magnus Carlsen on the piece you'd least like to be forced to move
+async function botMaybeTouch(token) {
+  const me = botColor();
+  if (!charges[me].touch || forced || game.turn() !== playerColor || gameOverState()) return;
+  if (sanList.length < 12) return; // not in the opening
+  const a = await analysePlayerReplies(token, `✋ ${botShortName()} is eyeing your pieces…`);
+  if (!a) return render();
   let target = null;
-  for (const sq of pieces) {
-    const own = lines.filter((l) => l.move.slice(0, 2) === sq).map((l) => l.score);
-    const best = own.length ? Math.max(...own) : floor;
+  for (const sq of a.pieces) {
+    const best = bestOf(a.lines.filter((l) => l.move.slice(0, 2) === sq).map((l) => l.score), a.floor);
     if (!target || best < target.best) target = { sq, best };
   }
   // Only worth it if forcing that piece costs you a lot
-  const threshold = botId === 'midas' ? 100 : 200;
-  if (target && game.get(target.sq) && bestOverall - target.best >= threshold) {
+  if (target && game.get(target.sq) && a.bestOverall - target.best >= 200) {
     charges[me].touch--;
     forced = { sq: target.sq, color: playerColor };
     addNotice(`✋ ${botShortName()} used Touch Me Magnus Carlsen on your ${NAMES[game.get(target.sq).type]} (${target.sq}). Touch-move – you must move it this turn!`);
   }
+  render();
+}
+
+// ---------- King Midas's abilities ----------
+async function midasAbilities(token) {
+  const c = charges[botColor()];
+  if (game.turn() !== playerColor || gameOverState() || sanList.length < 8) return;
+  if (c.cage && (await midasGildedCage(token))) return;
+  if (token !== searchToken) return;
+  if (c.bribe && sanList.length >= 16) await midasBribe(token);
+}
+
+// 🔒 Gilded Cage: freeze the piece whose moves you need most
+async function midasGildedCage(token) {
+  const a = await analysePlayerReplies(token, '🔒 King Midas eyes your pieces greedily…');
+  if (!a) { render(); return false; }
+  let target = null;
+  for (const sq of a.pieces) {
+    // your best move if this piece were gold
+    const without = bestOf(a.lines.filter((l) => l.move.slice(0, 2) !== sq).map((l) => l.score), a.floor);
+    const remaining = a.allowed.filter((m) => m.from !== sq).length;
+    if (!remaining) continue; // never freeze you into having no moves at all
+    const loss = a.bestOverall - without;
+    if (!target || loss > target.loss) target = { sq, loss };
+  }
+  if (!target || target.loss < 120) { render(); return false; }
+  charges[botColor()].cage--;
+  frozen.set(target.sq, playerColor);
+  addNotice(`🔒 Gilded Cage! King Midas turned your ${NAMES[game.get(target.sq).type]} (${target.sq}) to gold – it can't move this turn.`);
+  render();
+  return true;
+}
+
+// 💰 Bribe: one of your pawns (on your 3rd–5th rank) defects to his side
+async function midasBribe(token) {
+  if (Math.random() > 0.35) return; // he doesn't bribe every chance he gets
+  const me = botColor();
+  const relRank = (sq) => (playerColor === 'w' ? Number(sq[1]) : 9 - Number(sq[1]));
+  const candidates = [];
+  for (const row of game.board()) {
+    for (const p of row) {
+      if (p && p.color === playerColor && p.type === 'p' && relRank(p.square) >= 3 && relRank(p.square) <= 5) {
+        candidates.push(p.square);
+      }
+    }
+  }
+  if (!candidates.length) return;
+  thinkingText = '💰 King Midas counts his gold…';
+  render();
+  let best = null;
+  for (const sq of candidates) {
+    const test = new Chess(game.fen());
+    test.remove(sq);
+    test.put({ type: 'p', color: me }, sq);
+    const res = await runSearch(test.fen(), 'go depth 6 movetime 150', { multipv: 1, contempt: 0 });
+    if (token !== searchToken) return;
+    const line = res.pv.get(1);
+    const yours = line ? line.score : test.inCheck() && !test.moves().length ? -30000 : 0;
+    if (!best || yours < best.yours) best = { sq, yours };
+  }
+  if (!best) return render();
+  charges[me].bribe--;
+  game.remove(best.sq);
+  game.put({ type: 'p', color: me }, best.sq);
+  frozen.delete(best.sq);
+  addNotice(`💰 Bribe! King Midas paid off your pawn on ${best.sq} – it defects to his side.`);
+  render();
+}
+
+// ---------- The Brawler's abilities ----------
+const TRASH_TALK = [
+  "You call that a defence? I've seen paper bags with better structure.",
+  "Your king's sweating. I can see it from here.",
+  "I don't need all my pieces to beat you. Watch.",
+  "Keep moving backwards, champ. The wall's coming up.",
+  "Every piece I lose is just a free warm-up.",
+  "Is your plan to bore me into resigning?",
+  "I hit harder than your whole back rank.",
+  "Look at the board. Now look at me. I'm the problem.",
+  "Bring your queen out. I've got a spot for her.",
+  "That's not a fortress, that's a sandcastle.",
+];
+
+async function brawlerAbilities(token) {
+  const c = charges[botColor()];
+  if (game.turn() !== playerColor || gameOverState() || sanList.length < 8) return;
+  if (c.taunt && (await brawlerTaunt(token))) return;
+  if (token !== searchToken) return;
+  if (c.trash) brawlerTrashTalk();
+}
+
+// 😤 Taunt: you must capture – used when every capture you have is a bad one
+async function brawlerTaunt(token) {
+  const legal = legalMoves();
+  const caps = legal.filter((m) => m.captured);
+  if (!caps.length || caps.length === legal.length) return false;
+  const a = await analysePlayerReplies(token, '😤 The Brawler sizes you up…');
+  if (!a) { render(); return false; }
+  const capSet = new Set(caps.map((m) => m.lan));
+  const bestCapture = bestOf(a.lines.filter((l) => capSet.has(l.move)).map((l) => l.score), a.floor);
+  if (a.bestOverall - bestCapture < 150) { render(); return false; }
+  charges[botColor()].taunt--;
+  taunted = playerColor;
+  addNotice("😤 Taunt! The Brawler: \"Come on, take it. I dare you.\" – you must capture something this turn.");
+  render();
+  return true;
+}
+
+// 🗯️ Trash Talk: cloud a 4x4 block of the board around his attack
+function brawlerTrashTalk() {
+  const want = game.inCheck() ? 0.7 : 0.3;
+  if (Math.random() > want) return;
+  const me = botColor();
+  const myKing = findKing(playerColor);
+  let best = null;
+  for (let f0 = 0; f0 <= 4; f0++) {
+    for (let r0 = 1; r0 <= 5; r0++) {
+      let score = Math.random() * 0.5;
+      for (let df = 0; df < 4; df++) {
+        for (let dr = 0; dr < 4; dr++) {
+          const sq = FILES[f0 + df] + (r0 + dr);
+          const p = game.get(sq);
+          if (sq === myKing) score += 3;
+          if (p && p.color === me) score += 2;
+          if (p && p.color === playerColor && game.isAttacked(sq, me)) score += 1.5;
+        }
+      }
+      if (!best || score > best.score) best = { f0, r0, score };
+    }
+  }
+  fog = new Set();
+  for (let df = 0; df < 4; df++) for (let dr = 0; dr < 4; dr++) fog.add(FILES[best.f0 + df] + (best.r0 + dr));
+  charges[me].trash--;
+  const line = TRASH_TALK[Math.floor(Math.random() * TRASH_TALK.length)];
+  addNotice(`🗯️ Trash Talk! The Brawler: "${line}" – part of the board is clouded this turn.`);
   render();
 }
 
@@ -394,7 +606,7 @@ function cancelSearch() {
   thinking = false;
 }
 
-async function stockfishThink(fen, allowed, { boosted = false, restricted = false } = {}) {
+async function stockfishThink(fen, allowed, token, { boosted = false, restricted = false } = {}) {
   let go = boosted ? 'go depth 14 movetime 3000' : `go movetime ${moveTimeMs()}`;
   if (restricted) go = withSearchMoves(go, allowed);
   const { bestmove, pv } = await runSearch(fen, go, { skill: boosted ? 20 : Number(levelSel.value) });
@@ -473,6 +685,120 @@ async function midasThink(fen, allowed, token, { boosted = false, restricted = f
   return allowed[Math.floor(Math.random() * allowed.length)].lan;
 }
 
+
+// ---------- The Brawler: all-out attack ----------
+// Stockfish gives its top 8 moves; he re-ranks them for violence and will
+// accept being somewhat worse (a "sacrifice margin") if the move is aggressive.
+async function brawlerThink(fen, allowed, token, { restricted = false } = {}) {
+  if (allowed.length === 0) {
+    const l = berserkLeaps()[0];
+    return l ? `leap:${l.from}${l.to}` : null;
+  }
+  const skill = Number(levelSel.value);
+  const depth = 4 + Math.round(skill / 3);
+  let go = `go depth ${depth} movetime ${moveTimeMs()}`;
+  if (restricted) go = withSearchMoves(go, allowed);
+  const res = await runSearch(fen, go, { multipv: 8, contempt: 100 });
+  if (token !== searchToken) return null;
+
+  const byLan = new Map(allowed.map((m) => [m.lan, m]));
+  const lines = [...res.pv.values()].filter((l) => byLan.has(l.move));
+  if (!lines.length) return byLan.has(res.bestmove) ? res.bestmove : allowed[0].lan;
+  const top = Math.max(...lines.map((l) => l.score));
+  lastBotEval = top;
+  // How much worse than the best move he's willing to go for an attack;
+  // Rage makes him wilder.
+  const stage = rageStage();
+  const sacMargin = 260 - skill * 6 + stage * 40; // 260cp at level 1 .. 140cp at max (+rage)
+  const fury = 1 + stage * 0.25;
+  const noise = (20 - skill) * 6;
+
+  let best = null;
+  for (const { move, score } of lines) {
+    if (score < top - sacMargin && score < 25000) continue;
+    const m = byLan.get(move);
+    const total = score + brawlBonus(fen, m) * fury + (Math.random() - 0.5) * noise;
+    if (!best || total > best.total) best = { lan: move, total };
+  }
+
+  // 🪓 Berserker King: also consider knight-leaps with the king
+  const leaps = berserkLeaps()
+    .sort((a, b) => (b.captured ? VALUE[b.captured] : 0) - (a.captured ? VALUE[a.captured] : 0))
+    .slice(0, 4);
+  if (leaps.length) {
+    thinkingText = '🪓 The Berserker King is looking for something to smash…';
+    updateStatus();
+  }
+  for (const l of leaps) {
+    const r = await runSearch(l.fen, 'go depth 6 movetime 200', { multipv: 1, contempt: 0 });
+    if (token !== searchToken) return null;
+    const yours = r.pv.get(1);
+    if (!yours) continue;
+    const score = -yours.score; // your view -> his view
+    if (score < top - sacMargin) continue;
+    const bonus = (40 + (l.captured ? 30 + VALUE[l.captured] * 0.05 : 0)) * fury;
+    const total = score + bonus + (Math.random() - 0.5) * noise;
+    if (!best || total > best.total) best = { lan: `leap:${l.from}${l.to}`, total };
+  }
+  return best ? best.lan : lines[0].move;
+}
+
+function brawlBonus(fen, m) {
+  const me = m.color;
+  const enemy = me === 'w' ? 'b' : 'w';
+  const before = new Chess(fen);
+  const after = new Chess(fen);
+  after.move(m.lan);
+  const kingSq = (board, color) => {
+    for (const row of board.board()) for (const p of row) if (p && p.type === 'k' && p.color === color) return p.square;
+    return null;
+  };
+  const eKing = kingSq(after, enemy);
+  let b = 0;
+
+  if (after.inCheck()) b += 70;                                  // checks!
+  if (m.captured) b += 30 + VALUE[m.captured] * 0.05;            // trades are fine by him
+
+  // Pressure on the squares around your king
+  if (eKing) {
+    const zone = [];
+    const f = FILES.indexOf(eKing[0]);
+    const r = Number(eKing[1]);
+    for (let df = -1; df <= 1; df++) {
+      for (let dr = -1; dr <= 1; dr++) {
+        const nf = f + df;
+        const nr = r + dr;
+        if (nf >= 0 && nf < 8 && nr >= 1 && nr <= 8) zone.push(FILES[nf] + nr);
+      }
+    }
+    const pressure = (board) => zone.filter((sq) => board.isAttacked(sq, me)).length;
+    b += (pressure(after) - pressure(before)) * 15;
+
+    // March toward the king; retreating is for cowards
+    if (m.piece !== 'k') {
+      const step = chebyshev(m.from, eKing) - chebyshev(m.to, eKing);
+      b += step > 0 ? step * 10 : step * 15;
+    }
+    // Pawn storm near your king
+    if (m.piece === 'p' && Math.abs(FILES.indexOf(m.from[0]) - f) <= 2) b += 15;
+  }
+
+  // Threats: your valuable pieces now under attack
+  for (const row of after.board()) {
+    for (const p of row) {
+      if (p && p.color === enemy && p.type !== 'p' && p.type !== 'k' && after.isAttacked(p.square, me)) b += 8;
+    }
+  }
+
+  // Forcing: the fewer replies you have, the more likely you go wrong
+  const replies = after.moves().length;
+  b += Math.max(0, 20 - replies) * 4;
+
+  // Fearless: leaving a piece hanging for the attack doesn't bother him
+  if (!m.captured && m.piece !== 'p' && after.isAttacked(m.to, enemy)) b += 15;
+  return b;
+}
+
 function chebyshev(a, b) {
   return Math.max(
     Math.abs(FILES.indexOf(a[0]) - FILES.indexOf(b[0])),
@@ -539,7 +865,9 @@ function render() {
       div.className = 'sq ' + ((fileIdx + rank) % 2 === 0 ? 'light' : 'dark');
       div.dataset.square = sq;
 
-      if (lastMove && (sq === lastMove.from || sq === lastMove.to)) div.classList.add('last');
+      const fogged = fog && fog.has(sq) && game.turn() === playerColor;
+      if (fogged) div.classList.add('fog');
+      if (!fogged && lastMove && (sq === lastMove.from || sq === lastMove.to)) div.classList.add('last');
       if (sq === selected) div.classList.add('selected');
       if (sq === kingInCheck) div.classList.add('check');
       if (frozen.has(sq)) div.classList.add('golden');
@@ -551,7 +879,7 @@ function render() {
         if (pickMode.targets.has(sq)) div.classList.add('bj-target');
       }
 
-      const hint = hints.find((m) => m.to === sq);
+      const hint = !fogged && hints.find((m) => m.to === sq);
       if (hint) {
         div.classList.add('hint');
         if (hint.captured) div.classList.add('capture');
@@ -559,6 +887,7 @@ function render() {
 
       const piece = game.get(sq);
       if (piece) div.appendChild(pieceEl(piece.color, piece.type, frozen.has(sq)));
+      if (berserk && piece && piece.type === 'k' && piece.color === botColor()) div.classList.add('berserk');
 
       // Coordinates on the edges
       if (row === 7) div.appendChild(coord('file', FILES[fileIdx]));
@@ -637,9 +966,13 @@ function updateStatus() {
     text = '🃏 Blackjack!';
   } else if (abilityBusy) {
     text = '🧠 Extreme Thinking… scanning the top 10 moves';
+  } else if (thinking) {
+    text = thinkingText;
   } else if (game.turn() === playerColor && forcedPieceFor(playerColor)) {
     const sq = forcedPieceFor(playerColor);
     text = `Your move – touch-move! You must move your ${NAMES[game.get(sq).type]} (${sq}).`;
+  } else if (game.turn() === playerColor && taunted === playerColor && legalMoves().some((m) => m.captured)) {
+    text = 'Your move – taunted! You must capture something.';
   } else if (game.turn() === playerColor) {
     text = game.inCheck() ? 'Your move – you are in check!' : 'Your move.';
   } else {
@@ -648,6 +981,7 @@ function updateStatus() {
   statusEl.textContent = text;
   document.getElementById('undo').disabled = busy;
   renderAbilities();
+  renderRage();
   noticeEl.textContent = notice;
   noticeEl.hidden = !notice;
 }
@@ -655,6 +989,18 @@ function updateStatus() {
 function renderBotCard() {
   botNameEl.textContent = BOTS[botId].name;
   botDescEl.textContent = BOTS[botId].desc;
+}
+
+function renderRage() {
+  const el = document.getElementById('rage');
+  el.hidden = botId !== 'brawler';
+  if (el.hidden) return;
+  const pct = Math.min(100, (rage / 9) * 100);
+  el.classList.toggle('is-berserk', berserk);
+  el.querySelector('.rage-fill').style.width = pct + '%';
+  el.querySelector('.rage-text').textContent = berserk
+    ? '🪓 BERSERKER KING – his King can leap like a knight'
+    : `🔥 Rage ${rage}/9 – ${RAGE_STAGES[rageStage()].name}`;
 }
 
 // ---------- Input ----------
@@ -756,7 +1102,7 @@ document.getElementById('promoCancel').addEventListener('click', () => {
 
 // ---------- Blackjack Tile ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const sideName = (color) => (color === playerColor ? 'Your' : BOTS[botId].name.replace(' 👑', '') + "'s");
+const sideName = (color) => (color === playerColor ? 'Your' : botShortName() + "'s");
 const pieceName = (sq) => {
   const p = game.get(sq);
   return `${sideName(p.color)} ${NAMES[p.type]} (${sq})`;
@@ -812,9 +1158,91 @@ async function afterMove(move) {
     if (token !== searchToken) return false;
   }
   maybeSpawnTile();
+  updateRage();
   recordPosition();
   render();
   return true;
+}
+
+// ---------- 🔥 Rage / 🪓 Berserker King (The Brawler's passive) ----------
+function material(color) {
+  let n = 0;
+  for (const row of game.board()) for (const p of row) if (p && p.color === color) n += PTS[p.type];
+  return n;
+}
+
+const rageStage = () => RAGE_STAGES.filter((st) => rage >= st.at).length - 1; // 0..3
+
+function updateRage() {
+  if (botId !== 'brawler') return;
+  const lost = Math.max(0, 39 - material(botColor()));
+  const before = rageStage();
+  rage = Math.max(rage, lost);
+  const stage = rageStage();
+  if (stage > before && stage < 3) {
+    addNotice(`🔥 The Brawler is ${RAGE_STAGES[stage].name.toLowerCase()}! (Rage ${rage}/9)`);
+  }
+  if (!berserk && rage >= 9) {
+    berserk = true;
+    addNotice('🪓 BERSERKER KING! The Brawler has lost so much he has gone berserk – his King can now also leap like a knight (never onto a square you attack, and never to capture your King).');
+  }
+}
+
+// Knight-leaps available to the Berserker King right now
+function berserkLeaps() {
+  const me = botColor();
+  if (!berserk || game.turn() !== me) return [];
+  const from = findKing(me);
+  if (!from || frozen.has(from)) return [];
+  if (forced && forced.color === me && forcedPieceFor(me) && forced.sq !== from) return [];
+  if (taunted === me) return [];
+  const f = FILES.indexOf(from[0]);
+  const r = Number(from[1]);
+  const out = [];
+  for (const [df, dr] of [[1, 2], [2, 1], [2, -1], [1, -2], [-1, -2], [-2, -1], [-2, 1], [-1, 2]]) {
+    const nf = f + df;
+    const nr = r + dr;
+    if (nf < 0 || nf > 7 || nr < 1 || nr > 8) continue;
+    const to = FILES[nf] + nr;
+    const target = game.get(to);
+    if (target && (target.color === me || target.type === 'k')) continue;
+    // must not land on a square you attack (checked with the king already moved)
+    const test = new Chess(game.fen());
+    test.remove(from);
+    if (target) test.remove(to);
+    test.put({ type: 'k', color: me }, to);
+    if (test.isAttacked(to, playerColor)) continue;
+    out.push({ from, to, captured: target ? target.type : null, fen: leapFen(test) });
+  }
+  return out;
+}
+
+// FEN after a leap: board from `test`, your turn next, no en passant
+function leapFen(test) {
+  const [board, , castling] = test.fen().split(' ');
+  const [, turn, , , half, full] = game.fen().split(' ');
+  return [board, turn === 'w' ? 'b' : 'w', castling, '-', half, turn === 'b' ? Number(full) + 1 : full].join(' ');
+}
+
+// Apply a Berserker leap; returns a chess.js-like move object
+function berserkLeap(from, to) {
+  const leap = berserkLeaps().find((l) => l.from === from && l.to === to);
+  if (!leap) return null;
+  const color = game.turn();
+  const parts = leap.fen.split(' ');
+  if (leap.captured) parts[4] = '0';
+  else parts[4] = String(Number(parts[4]) + 1);
+  game.load(parts.join(' '));
+  return {
+    color,
+    from,
+    to,
+    piece: 'k',
+    captured: leap.captured || undefined,
+    flags: 'z',
+    san: `K${leap.captured ? 'x' : ''}${to}🪓`,
+    lan: `${from}${to}`,
+  };
 }
 
 async function blackjackTile(sq, token) {
@@ -863,7 +1291,7 @@ function botPickTarget(sq, targets) {
     .sort((a, b) => b.v - a.v);
   const best = ranked[0];
   // King Midas always gambles; Stockfish only bets on targets worth as much as itself
-  if (botId === 'midas' || best.v >= mine) return best.t;
+  if (botId !== 'stockfish' || best.v >= mine) return best.t; // Midas & the Brawler always gamble
   return null;
 }
 
@@ -940,7 +1368,7 @@ function cardEl(card, hidden = false) {
 
 function drawDuel(duel) {
   const { you, them, hands, hideThemHole, score } = duel;
-  bjUI.score.textContent = `You ${score.you} – ${score.them} ${BOTS[botId].name.replace(' 👑', '')}   (first to 3)`;
+  bjUI.score.textContent = `You ${score.you} – ${score.them} ${botShortName()}   (first to 3)`;
   for (const [side, labelEl, cardsEl, hideHole] of [
     ['them', bjUI.themLabel, bjUI.themCards, hideThemHole],
     ['you', bjUI.youLabel, bjUI.youCards, false],
@@ -1072,8 +1500,8 @@ function renderAbilities() {
   const ok = canUseAbility();
   abBoost.disabled = !ok || !mine.boost || !!boostHints;
   abTouch.disabled = !ok || !mine.touch || !!(forced && forced.color === botColor());
-  document.getElementById('abBot').textContent =
-    `${botShortName()} has: 🧠 ×${bot.boost}   ✋ ×${bot.touch}`;
+  document.getElementById('abBot').textContent = `${botShortName()} has: ` +
+    Object.entries(bot).map(([id, n]) => `${ABILITIES[id].icon} ${ABILITIES[id].name} ×${n}`).join(' · ');
 }
 
 // 🧠 Extreme Thinking Boost: 3 random moves out of Stockfish's top 10, unranked
@@ -1180,14 +1608,18 @@ function newGame() {
   recordPosition();
   tile = null;
   tileEverAppeared = false;
-  charges = freshCharges();
   forced = null;
+  fog = null;
+  taunted = null;
+  rage = 0;
+  berserk = false;
   boostHints = null;
   abilityBusy = false;
   lastBotEval = 0;
   if (touchMode) finishTouch(null);
   playerColor = colorSel.value;
   botId = botSel.value;
+  charges = freshCharges();
   orientation = playerColor;
   selected = null;
   lastMove = null;
@@ -1205,6 +1637,7 @@ bjToggle.addEventListener('change', () => {
 });
 try { bjToggle.checked = localStorage.getItem('bjTile') !== '0'; } catch {}
 
+charges = freshCharges();
 recordPosition();
 markPlayerTurn();
 renderBotCard();

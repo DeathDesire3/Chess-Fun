@@ -39,6 +39,19 @@ Bot strength uses Stockfish's `Skill Level` option (0–20) plus a short think t
   - A gold piece can't move (or castle) on its owner's next turn, then thaws. It can still be captured and still gives check.
   - If gold pieces leave a side with no legal moves: in check = checkmate, otherwise draw.
 
+**King Midas's abilities** (instead of Boost/Touch):
+
+- **🔒 Gilded Cage ×2** – turns one of your pieces to gold for your next turn. He searches your position and picks the piece whose moves you need most (only if it costs you ≥ ~1 pawn, and never one that would leave you with no moves at all).
+- **💰 Bribe ×1** – later in the game, one of your pawns on your 3rd–5th rank defects to his side. He tests each candidate with Stockfish and bribes the one that hurts you most.
+
+### The Brawler 🥊
+
+*The best defence is the best offence.* Stockfish gives him its top 8 moves; he re-ranks them for violence – checks, attacks on the squares around your king, threats on your pieces, forcing moves that leave you few replies, pawn storms – and punishes retreats. He'll accept a move up to a "sacrifice margin" worse than the best (≈2.6 pawns at level 1, ≈1.4 at max), so he gambles material but still plays real chess.
+
+- **🔥 Rage (passive)** – every point of material he loses (p=1, N/B=3, R=5, Q=9) fills his Rage meter for good. **3+: Fired up**, **6+: Seeing red** – each stage makes him more aggressive and widens his sacrifice margin. **9+: 🪓 BERSERKER KING** – his King glows red and can **also leap like a knight**. It can never leap onto a square you attack, and can't capture your King that way. Stockfish doesn't know about leaping kings, so the game checks each leap's landing square itself and has Stockfish evaluate the position after each leap.
+- **🗯️ Trash Talk ×3** – a line of trash talk and a **4×4 block of the board is clouded** for your next turn, placed where his attack is (around your king / his pieces / your threatened pieces).
+- **😤 Taunt ×2** – **you must capture something this turn**. He only uses it when every capture you have is clearly worse than your best move – i.e. his bait is poisoned.
+
 ### How Stockfish copes with gold
 
 Stockfish only knows normal chess, so the game works around it:
@@ -55,12 +68,12 @@ Limit: it's one reply deep. Further ahead, Stockfish assumes gold pieces can mov
 
 ## Abilities
 
-You and the bot each get the same charges every game (see the **Abilities** panel):
+You always get these (see the **Abilities** panel). **Stockfish** gets the same set; King Midas and The Brawler have their own abilities instead (below).
 
 - **🧠 Extreme Thinking Boost ×3** – full-strength Stockfish scans the top 10 moves and shows you **3 of them at random** as purple arrows, all the same colour – you never learn which one is best (or if the best is even among them). Lasts for that turn.
-  *Bot version:* it plays one move at full strength with a long, deep think. It uses it when it's in check or losing, and occasionally at random.
+  *Stockfish's version:* it plays one move at full strength with a long, deep think. It uses it when it's in check or losing, and occasionally at random.
 - **✋ Touch Me Magnus Carlsen ×1** – touch-move! Touch one of your opponent's pieces: on their next turn **they must move that piece**. If it's captured, vanishes, is gold, or simply has no legal move, the curse fizzles.
-  *Bot version:* after its move it runs one search of *your* position, works out which of your pieces would hurt you most to be forced to move, and only uses it when that costs you a lot (≥2 pawns for Stockfish, ≥1 for the reckless King Midas). Not in the opening.
+  *Stockfish's version:* after its move it runs one search of *your* position, works out which of your pieces would hurt you most to be forced to move, and only uses it when that costs you at least ~2 pawns. Not in the opening.
 
 Using an ability doesn't use up your move. Undo rewinds to the start of your turn, so it also refunds abilities used that turn.
 
