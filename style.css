@@ -88,6 +88,22 @@ button:hover { background: #373e47; }
 }
 
 .piece { pointer-events: none; z-index: 1; }
+
+/* Golden Touch: frozen pieces */
+.sq.golden { box-shadow: inset 0 0 14px 2px rgba(255, 196, 0, 0.85); }
+.piece.gold {
+  color: #ffd700 !important;
+  text-shadow: 0 0 2px #5c4300, 0 0 2px #5c4300, 0 0 10px #ffbf00 !important;
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+.piece.b.gold {
+  color: #b8860b !important;
+  text-shadow: 0 0 2px #fff3, 0 0 10px #ffbf00 !important;
+}
+@keyframes shimmer {
+  0%, 100% { filter: brightness(1); }
+  50%      { filter: brightness(1.35); }
+}
 .piece.w { color: #fff;  text-shadow: 0 0 2px #000, 0 0 2px #000, 0 0 1px #000; }
 .piece.b { color: #111;  text-shadow: 0 0 2px #fff6; }
 
@@ -153,6 +169,27 @@ button:hover { background: #373e47; }
   border-radius: 6px;
   font-weight: 600;
 }
+
+/* bot card + Golden Touch notice */
+.bot-card {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  background: #2d333b;
+  border-radius: 6px;
+}
+.bot-card h2 { margin: 0 0 4px; font-size: 1.1rem; }
+.bot-card p { margin: 0; font-size: 0.9rem; color: #adbac7; line-height: 1.4; }
+
+.notice {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #4a3b0c;
+  color: #ffe58a;
+  border: 1px solid #c9a227;
+  font-size: 0.95rem;
+}
+.notice[hidden] { display: none; }
 
 .moves {
   margin: 0;

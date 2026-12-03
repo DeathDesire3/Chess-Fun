@@ -26,10 +26,23 @@ python3 -m http.server 8000
 
 Bot strength uses Stockfish's `Skill Level` option (0–20) plus a short think time.
 
+## Bots
+
+- **Stockfish** – normal chess engine, strength set by *Bot level*.
+- **King Midas 👑** – plays all-out attack: he takes Stockfish's top 6 candidate moves and re-ranks them with big bonuses for captures, checks, pushing pieces toward your king and pawn storms (lower levels = shallower search + sloppier picks).
+  - **Golden Touch (passive):** when one of his pawns captures, any piece on the two squares diagonally *in front* of that pawn turns to gold – his own pieces too. White pawns touch upward, Black pawns downward:
+
+    ```
+    [y][ ][y]      y = turned to gold
+    [ ][x][ ]      x = Midas's pawn after capturing (shown for a White pawn)
+    ```
+  - A gold piece can't move (or castle) on its owner's next turn, then thaws. It can still be captured and still gives check.
+  - If gold pieces leave a side with no legal moves: in check = checkmate, otherwise draw.
+
 ## Controls
 
 - Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
-- **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
+- Pick an **Opponent**, **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
 
 ## Licenses
 

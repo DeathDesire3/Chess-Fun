@@ -12,6 +12,13 @@
 
     <section class="controls">
       <label>
+        Opponent
+        <select id="bot">
+          <option value="stockfish">Stockfish</option>
+          <option value="midas">King Midas 👑</option>
+        </select>
+      </label>
+      <label>
         Play as
         <select id="color">
           <option value="w">White</option>
@@ -45,7 +52,12 @@
         </div>
       </div>
       <aside class="side">
+        <div class="bot-card">
+          <h2 id="botName">Stockfish</h2>
+          <p id="botDesc"></p>
+        </div>
         <p id="status" class="status">Loading…</p>
+        <p id="notice" class="notice" hidden></p>
         <ol id="moves" class="moves"></ol>
       </aside>
     </div>

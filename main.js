@@ -3,22 +3,127 @@ import { Chess } from './lib/chess.js';
 // ---------- DOM ----------
 const boardEl = document.getElementById('board');
 const statusEl = document.getElementById('status');
+const noticeEl = document.getElementById('notice');
 const movesEl = document.getElementById('moves');
 const colorSel = document.getElementById('color');
 const levelSel = document.getElementById('level');
+const botSel = document.getElementById('bot');
+const botNameEl = document.getElementById('botName');
+const botDescEl = document.getElementById('botDesc');
+
+// ---------- Bots ----------
+const BOTS = {
+  stockfish: {
+    name: 'Stockfish',
+    desc: 'The classic engine. Plays solid, normal chess.',
+  },
+  midas: {
+    name: 'King Midas 👑',
+    desc:
+      'Plays all-out attack. Golden Touch: when one of his pawns captures, ' +
+      'any piece on the two squares diagonally in front of it turns to gold ' +
+      '(his or yours) and is frozen for its next turn.',
+  },
+};
 
 // ---------- State ----------
 const game = new Chess();
 let playerColor = 'w';
 let orientation = 'w';
+let botId = 'stockfish';
 let selected = null;      // square the player has clicked, e.g. "e2"
 let lastMove = null;      // { from, to }
 let engineReady = false;
 let thinking = false;
+let notice = '';
+
+// Golden Touch: square -> colour of the frozen piece. A frozen piece can't
+// move on its owner's next turn; it thaws once that owner has made a move.
+let frozen = new Map();
+const frozenStack = [];   // snapshot of `frozen` before each move (for Undo)
 
 // Solid glyphs for both sides (coloured with CSS). ︎ stops emoji rendering.
 const GLYPHS = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+const NAMES = { k: 'King', q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight', p: 'Pawn' };
+const VALUE = { p: 100, n: 300, b: 320, r: 500, q: 900, k: 0 };
 const FILES = 'abcdefgh';
+
+const botColor = () => (playerColor === 'w' ? 'b' : 'w');
+
+// ---------- Rules helpers (chess.js + Golden Touch) ----------
+function isMoveAllowed(m) {
+  if (frozen.has(m.from)) return false;
+  // Castling also moves the rook, so a gold rook blocks it
+  if (m.flags.includes('k') && frozen.has('h' + m.from[1])) return false;
+  if (m.flags.includes('q') && frozen.has('a' + m.from[1])) return false;
+  return true;
+}
+
+function legalMoves(opts = {}) {
+  return game.moves({ ...opts, verbose: true }).filter(isMoveAllowed);
+}
+
+// The two squares diagonally in front of a pawn standing on `sq`
+function forwardDiagonals(sq, color) {
+  const f = FILES.indexOf(sq[0]);
+  const r = Number(sq[1]) + (color === 'w' ? 1 : -1);
+  const out = [];
+  if (r < 1 || r > 8) return out;
+  for (const df of [-1, 1]) {
+    const nf = f + df;
+    if (nf >= 0 && nf < 8) out.push(FILES[nf] + r);
+  }
+  return out;
+}
+
+function gameOverState() {
+  if (legalMoves().length === 0) return game.inCheck() ? 'checkmate' : 'stalemate';
+  if (game.isThreefoldRepetition()) return 'threefold';
+  if (game.isInsufficientMaterial()) return 'insufficient';
+  if (game.isDraw()) return 'fifty';
+  return null;
+}
+
+// Play a move and apply the Golden Touch rule. Returns the chess.js move.
+function doMove(input) {
+  const snapshot = new Map(frozen);
+  const move = game.move(input);
+  if (!move) return null;
+  frozenStack.push(snapshot);
+
+  // A captured gold piece is gone
+  frozen.delete(move.to);
+  if (move.flags.includes('e')) frozen.delete(move.to[0] + move.from[1]);
+
+  // The mover's gold pieces have now sat out their turn -> thaw
+  for (const [sq, c] of [...frozen]) if (c === move.color) frozen.delete(sq);
+
+  // King Midas's pawns: Golden Touch on capture
+  if (botId === 'midas' && move.color === botColor() && move.piece === 'p' && move.captured) {
+    const touched = [];
+    for (const sq of forwardDiagonals(move.to, move.color)) {
+      const p = game.get(sq);
+      if (p) {
+        frozen.set(sq, p.color);
+        touched.push(`${p.color === playerColor ? 'your' : 'his own'} ${NAMES[p.type]} on ${sq}`);
+      }
+    }
+    notice = touched.length
+      ? `✨ Golden Touch! Midas turned ${touched.join(' and ')} to gold.`
+      : '';
+  } else if (move.color === playerColor) {
+    notice = '';
+  }
+
+  lastMove = { from: move.from, to: move.to };
+  return move;
+}
+
+function undoMove() {
+  if (!game.undo()) return false;
+  frozen = frozenStack.pop() || new Map();
+  return true;
+}
 
 // ---------- Stockfish (runs in a Web Worker) ----------
 const engine = new Worker('lib/stockfish.js');
@@ -26,53 +131,78 @@ const engine = new Worker('lib/stockfish.js');
 // late reply from an old search (after New game / Undo) is ignored.
 let searchToken = 0;
 const pendingSearches = [];
+let pvInfo = new Map();   // multipv index -> { move, score }
+let searchMoves = [];     // allowed moves for the current search
 
 engine.onmessage = (e) => {
   const line = typeof e.data === 'string' ? e.data : '';
   if (line === 'uciok') {
     engineReady = true;
-    applyLevel();
+    configureEngine();
     engine.postMessage('isready');
   } else if (line === 'readyok') {
-    updateStatus();
+    render();
     maybeEngineMove();
+  } else if (line.startsWith('info') && line.includes(' pv ')) {
+    if (pendingSearches[0] === searchToken) parseInfo(line);
   } else if (line.startsWith('bestmove')) {
     const token = pendingSearches.shift();
     if (token !== searchToken) return; // stale result
     thinking = false;
-    const uci = line.split(' ')[1];
-    if (uci && uci !== '(none)') {
-      const move = game.move({
-        from: uci.slice(0, 2),
-        to: uci.slice(2, 4),
-        promotion: uci[4] || 'q',
-      });
-      if (move) lastMove = { from: move.from, to: move.to };
+    const uci = chooseMove(line.split(' ')[1]);
+    if (uci) {
+      doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
     }
     render();
+    // If the player is completely frozen in (no legal moves) the game is over;
+    // render() already reports it.
   }
 };
 engine.postMessage('uci');
 
-function applyLevel() {
-  const skill = Number(levelSel.value);
-  engine.postMessage(`setoption name Skill Level value ${skill}`);
+function configureEngine() {
+  if (botId === 'midas') {
+    engine.postMessage('setoption name Skill Level value 20');
+    engine.postMessage('setoption name MultiPV value 6');
+    engine.postMessage('setoption name Contempt value 100'); // hates draws
+  } else {
+    engine.postMessage(`setoption name Skill Level value ${Number(levelSel.value)}`);
+    engine.postMessage('setoption name MultiPV value 1');
+    engine.postMessage('setoption name Contempt value 24');
+  }
+}
+
+function parseInfo(line) {
+  const mpv = /\bmultipv (\d+)/.exec(line);
+  const sc = /\bscore (cp|mate) (-?\d+)/.exec(line);
+  const pv = /\bpv (\S+)/.exec(line);
+  if (!sc || !pv) return;
+  let score = Number(sc[2]);
+  if (sc[1] === 'mate') score = score > 0 ? 30000 - score * 10 : -30000 - score * 10;
+  pvInfo.set(mpv ? Number(mpv[1]) : 1, { move: pv[1], score });
 }
 
 // Low levels also think for less time so they feel weaker / snappier.
 function moveTimeMs() {
-  const skill = Number(levelSel.value);
-  return 200 + skill * 50; // 200ms .. 1200ms
+  return 200 + Number(levelSel.value) * 50; // 200ms .. 1200ms
 }
 
 function maybeEngineMove() {
-  if (!engineReady || thinking || game.isGameOver()) return;
+  if (!engineReady || thinking || gameOverState()) return;
   if (game.turn() === playerColor) return;
   thinking = true;
-  updateStatus();
+  render();
+  searchMoves = legalMoves();
+  pvInfo = new Map();
   pendingSearches.push(searchToken);
   engine.postMessage(`position fen ${game.fen()}`);
-  engine.postMessage(`go movetime ${moveTimeMs()}`);
+
+  const skill = Number(levelSel.value);
+  let cmd = `go movetime ${moveTimeMs()}`;
+  if (botId === 'midas') cmd = `go depth ${3 + Math.round(skill / 3)} movetime ${moveTimeMs()}`;
+  // Only let the engine consider moves of non-gold pieces ("searchmoves" must be last)
+  if (frozen.size > 0) cmd += ' searchmoves ' + searchMoves.map((m) => m.lan).join(' ');
+  engine.postMessage(cmd);
 }
 
 function cancelSearch() {
@@ -81,11 +211,76 @@ function cancelSearch() {
   thinking = false;
 }
 
+function chooseMove(bestUci) {
+  const allowed = new Map(searchMoves.map((m) => [m.lan, m]));
+  if (allowed.size === 0) return null;
+
+  if (botId === 'midas') {
+    // Re-rank the engine's top lines with a big appetite for violence
+    const noise = (20 - Number(levelSel.value)) * 8; // weaker levels = sloppier
+    let best = null;
+    for (const { move, score } of pvInfo.values()) {
+      const m = allowed.get(move);
+      if (!m) continue;
+      const total = score + aggressionBonus(m) + (Math.random() - 0.5) * noise;
+      if (!best || total > best.total) best = { lan: move, total };
+    }
+    if (best) return best.lan;
+  }
+
+  if (allowed.has(bestUci)) return bestUci;
+  const first = [...pvInfo.values()].find((p) => allowed.has(p.move));
+  if (first) return first.move;
+  const list = [...allowed.keys()];
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+function chebyshev(a, b) {
+  return Math.max(
+    Math.abs(FILES.indexOf(a[0]) - FILES.indexOf(b[0])),
+    Math.abs(Number(a[1]) - Number(b[1]))
+  );
+}
+
+function findKing(color) {
+  for (const row of game.board()) {
+    for (const p of row) if (p && p.type === 'k' && p.color === color) return p.square;
+  }
+  return null;
+}
+
+// Centipawn bonus that makes King Midas prefer attacking moves
+function aggressionBonus(m) {
+  let b = 0;
+  const enemy = m.color === 'w' ? 'b' : 'w';
+
+  if (m.captured) b += 40 + VALUE[m.captured] * 0.05;
+  if (m.san.includes('+')) b += 45;
+
+  // Golden Touch captures are his favourite thing in the world
+  if (m.piece === 'p' && m.captured) {
+    b += 50;
+    for (const sq of forwardDiagonals(m.to, m.color)) {
+      const p = game.get(sq);
+      if (!p) continue;
+      b += p.color === enemy ? 40 + VALUE[p.type] * 0.08 : -20;
+    }
+  }
+
+  // March pieces toward the enemy king
+  const king = findKing(enemy);
+  if (king && m.piece !== 'k') b += (chebyshev(m.from, king) - chebyshev(m.to, king)) * 12;
+
+  // Pawn storms
+  if (m.piece === 'p' && !m.captured) b += 8;
+  return b;
+}
+
 // ---------- Rendering ----------
 function render() {
   boardEl.innerHTML = '';
   const kingInCheck = game.inCheck() ? findKing(game.turn()) : null;
-  const hints = selected ? game.moves({ square: selected, verbose: true }) : [];
+  const hints = selected ? legalMoves({ square: selected }) : [];
 
   for (let row = 0; row < 8; row++) {
     for (let col = 0; col < 8; col++) {
@@ -100,6 +295,7 @@ function render() {
       if (lastMove && (sq === lastMove.from || sq === lastMove.to)) div.classList.add('last');
       if (sq === selected) div.classList.add('selected');
       if (sq === kingInCheck) div.classList.add('check');
+      if (frozen.has(sq)) div.classList.add('golden');
 
       const hint = hints.find((m) => m.to === sq);
       if (hint) {
@@ -110,7 +306,7 @@ function render() {
       const piece = game.get(sq);
       if (piece) {
         const span = document.createElement('span');
-        span.className = `piece ${piece.color}`;
+        span.className = `piece ${piece.color}` + (frozen.has(sq) ? ' gold' : '');
         span.textContent = GLYPHS[piece.type] + '︎';
         div.appendChild(span);
       }
@@ -133,15 +329,6 @@ function coord(kind, text) {
   return s;
 }
 
-function findKing(color) {
-  for (const row of game.board()) {
-    for (const p of row) {
-      if (p && p.type === 'k' && p.color === color) return p.square;
-    }
-  }
-  return null;
-}
-
 function renderMoves() {
   const history = game.history();
   movesEl.innerHTML = '';
@@ -154,25 +341,36 @@ function renderMoves() {
 }
 
 function updateStatus() {
+  const bot = BOTS[botId].name;
+  const over = engineReady ? gameOverState() : null;
   let text;
   if (!engineReady) {
     text = 'Loading Stockfish…';
-  } else if (game.isCheckmate()) {
-    text = game.turn() === playerColor ? 'Checkmate – Stockfish wins.' : 'Checkmate – you win! 🎉';
-  } else if (game.isStalemate()) {
-    text = 'Draw by stalemate.';
-  } else if (game.isThreefoldRepetition()) {
+  } else if (over === 'checkmate') {
+    text = game.turn() === playerColor ? `Checkmate – ${bot} wins.` : 'Checkmate – you win! 🎉';
+  } else if (over === 'stalemate') {
+    text = game.moves().length
+      ? `Draw – ${game.turn() === playerColor ? 'you are' : bot + ' is'} frozen solid with no moves.`
+      : 'Draw by stalemate.';
+  } else if (over === 'threefold') {
     text = 'Draw by threefold repetition.';
-  } else if (game.isInsufficientMaterial()) {
+  } else if (over === 'insufficient') {
     text = 'Draw – insufficient material.';
-  } else if (game.isDraw()) {
+  } else if (over === 'fifty') {
     text = 'Draw (50-move rule).';
   } else if (game.turn() === playerColor) {
     text = game.inCheck() ? 'Your move – you are in check!' : 'Your move.';
   } else {
-    text = 'Stockfish is thinking…';
+    text = botId === 'midas' ? 'King Midas is plotting…' : 'Stockfish is thinking…';
   }
   statusEl.textContent = text;
+  noticeEl.textContent = notice;
+  noticeEl.hidden = !notice;
+}
+
+function renderBotCard() {
+  botNameEl.textContent = BOTS[botId].name;
+  botDescEl.textContent = BOTS[botId].desc;
 }
 
 // ---------- Input ----------
@@ -181,20 +379,25 @@ boardEl.addEventListener('click', (e) => {
   if (!sqEl) return;
   const sq = sqEl.dataset.square;
 
-  if (!engineReady || thinking || game.isGameOver() || game.turn() !== playerColor) return;
+  if (!engineReady || thinking || gameOverState() || game.turn() !== playerColor) return;
 
   const piece = game.get(sq);
 
-  // Clicking one of your own pieces selects it
+  // Clicking one of your own pieces selects it (unless it's gold)
   if (piece && piece.color === playerColor) {
-    selected = selected === sq ? null : sq;
+    if (frozen.has(sq)) {
+      selected = null;
+      notice = `Your ${NAMES[piece.type]} on ${sq} is solid gold – it can't move this turn.`;
+    } else {
+      selected = selected === sq ? null : sq;
+    }
     render();
     return;
   }
 
   // Otherwise, try to move the selected piece there
   if (selected) {
-    const legal = game.moves({ square: selected, verbose: true }).find((m) => m.to === sq);
+    const legal = legalMoves({ square: selected }).find((m) => m.to === sq);
     if (legal) {
       if (legal.promotion) {
         showPromotion(selected, sq);
@@ -209,9 +412,8 @@ boardEl.addEventListener('click', (e) => {
 });
 
 function makePlayerMove(from, to, promotion) {
-  const move = game.move({ from, to, promotion });
+  const move = doMove({ from, to, promotion });
   if (!move) return;
-  lastMove = { from: move.from, to: move.to };
   selected = null;
   render();
   maybeEngineMove();
@@ -227,7 +429,7 @@ function showPromotion(from, to) {
   promoChoicesEl.innerHTML = '';
   for (const type of ['q', 'r', 'b', 'n']) {
     const btn = document.createElement('button');
-    btn.title = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' }[type];
+    btn.title = NAMES[type];
     btn.innerHTML = `<span class="piece ${playerColor}">${GLYPHS[type]}︎</span>`;
     btn.addEventListener('click', () => {
       const { from, to } = pendingPromotion;
@@ -250,20 +452,23 @@ document.getElementById('promoCancel').addEventListener('click', () => {
   render();
 });
 
+// ---------- Buttons ----------
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
-levelSel.addEventListener('change', () => engineReady && applyLevel());
+botSel.addEventListener('change', newGame);
+levelSel.addEventListener('change', () => engineReady && configureEngine());
 
 document.getElementById('undo').addEventListener('click', () => {
   hidePromotion();
   cancelSearch();
   // Undo back to the player's turn (usually your move + the bot's reply)
-  game.undo();
-  if (game.turn() !== playerColor) game.undo();
+  undoMove();
+  if (game.turn() !== playerColor) undoMove();
   const hist = game.history({ verbose: true });
   const prev = hist[hist.length - 1];
   lastMove = prev ? { from: prev.from, to: prev.to } : null;
   selected = null;
+  notice = '';
   render();
   maybeEngineMove(); // e.g. playing Black and undid back to the start
 });
@@ -277,13 +482,22 @@ function newGame() {
   hidePromotion();
   cancelSearch();
   game.reset();
+  frozen = new Map();
+  frozenStack.length = 0;
   playerColor = colorSel.value;
+  botId = botSel.value;
   orientation = playerColor;
   selected = null;
   lastMove = null;
-  if (engineReady) engine.postMessage('ucinewgame');
+  notice = '';
+  renderBotCard();
+  if (engineReady) {
+    configureEngine();
+    engine.postMessage('ucinewgame');
+  }
   render();
   maybeEngineMove();
 }
 
+renderBotCard();
 render();
