@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chess Fun – Play vs Stockfish</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="app">
+    <h1>Chess Fun</h1>
+
+    <section class="controls">
+      <label>
+        Play as
+        <select id="color">
+          <option value="w">White</option>
+          <option value="b">Black</option>
+        </select>
+      </label>
+      <label>
+        Bot level
+        <select id="level">
+          <option value="0">1 – Beginner</option>
+          <option value="3" selected>2 – Easy</option>
+          <option value="8">3 – Medium</option>
+          <option value="14">4 – Hard</option>
+          <option value="20">5 – Max</option>
+        </select>
+      </label>
+      <button id="newGame">New game</button>
+      <button id="undo">Undo</button>
+      <button id="flip">Flip board</button>
+    </section>
+
+    <div class="game">
+      <div id="board" class="board" aria-label="Chess board"></div>
+      <aside class="side">
+        <p id="status" class="status">Loading…</p>
+        <ol id="moves" class="moves"></ol>
+      </aside>
+    </div>
+  </main>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

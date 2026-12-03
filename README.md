@@ -1,0 +1,36 @@
+# Chess Fun
+
+A basic chess game in plain JavaScript where you play against the Stockfish engine. No build step — it's a static site, so it runs straight from GitHub Pages.
+
+## Play locally
+
+Browsers block Web Workers from `file://`, so serve the folder:
+
+```bash
+python3 -m http.server 8000
+# then open http://localhost:8000
+```
+
+## Host on GitHub Pages
+
+1. Push to `main`.
+2. On GitHub: **Settings → Pages → Build and deployment**.
+3. Source: **Deploy from a branch**, Branch: **main**, folder **/ (root)** → Save.
+4. After a minute the game is live at `https://deathdesire3.github.io/chess-fun/`.
+
+## How it works
+
+- `lib/chess.js` – [chess.js](https://github.com/jhlywa/chess.js) handles the rules (legal moves, check, mate, draws).
+- `lib/stockfish.js` – [stockfish.js](https://github.com/nmrugg/stockfish.js) (Stockfish 10 compiled to JS), run in a Web Worker and talked to over UCI.
+- `main.js` – board rendering, click-to-move, and the bot loop.
+
+Bot strength uses Stockfish's `Skill Level` option (0–20) plus a short think time.
+
+## Controls
+
+- Click a piece, then click a highlighted square to move. Pawns auto-promote to a queen.
+- **Play as** White or Black, pick a **Bot level**, **Undo**, **Flip board**.
+
+## Licenses
+
+chess.js is BSD-2-Clause (`lib/CHESSJS-LICENSE.txt`). Stockfish is GPLv3 (`lib/STOCKFISH-LICENSE.txt`).
