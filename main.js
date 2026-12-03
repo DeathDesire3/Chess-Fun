@@ -51,16 +51,16 @@ const FILES = 'abcdefgh';
 const botColor = () => (playerColor === 'w' ? 'b' : 'w');
 
 // ---------- Rules helpers (chess.js + Golden Touch) ----------
-function isMoveAllowed(m) {
-  if (frozen.has(m.from)) return false;
+function isMoveAllowed(m, gold = frozen) {
+  if (gold.has(m.from)) return false;
   // Castling also moves the rook, so a gold rook blocks it
-  if (m.flags.includes('k') && frozen.has('h' + m.from[1])) return false;
-  if (m.flags.includes('q') && frozen.has('a' + m.from[1])) return false;
+  if (m.flags.includes('k') && gold.has('h' + m.from[1])) return false;
+  if (m.flags.includes('q') && gold.has('a' + m.from[1])) return false;
   return true;
 }
 
 function legalMoves(opts = {}) {
-  return game.moves({ ...opts, verbose: true }).filter(isMoveAllowed);
+  return game.moves({ ...opts, verbose: true }).filter((m) => isMoveAllowed(m));
 }
 
 // The two squares diagonally in front of a pawn standing on `sq`
@@ -126,83 +126,85 @@ function undoMove() {
 }
 
 // ---------- Stockfish (runs in a Web Worker) ----------
+// Stockfish only knows normal chess. We drive it one search at a time:
+//  - `searchmoves` keeps it from moving gold pieces at the root, and
+//  - for King Midas, every Golden Touch capture is re-checked by setting up the
+//    position *after* the capture and asking Stockfish for the opponent's best
+//    reply using only their non-gold pieces.
 const engine = new Worker('lib/stockfish.js');
-// Each "go" produces exactly one "bestmove". We keep a queue of tokens so a
-// late reply from an old search (after New game / Undo) is ignored.
-let searchToken = 0;
-const pendingSearches = [];
-let pvInfo = new Map();   // multipv index -> { move, score }
-let searchMoves = [];     // allowed moves for the current search
+let searchToken = 0;            // bumped on New game / Undo to drop stale results
+let thinkingText = '';
+let engineChain = Promise.resolve(); // serialises searches (engine is idle between them)
+let currentJob = null;          // { pv: Map, resolve }
 
 engine.onmessage = (e) => {
   const line = typeof e.data === 'string' ? e.data : '';
   if (line === 'uciok') {
     engineReady = true;
-    configureEngine();
     engine.postMessage('isready');
   } else if (line === 'readyok') {
     render();
     maybeEngineMove();
   } else if (line.startsWith('info') && line.includes(' pv ')) {
-    if (pendingSearches[0] === searchToken) parseInfo(line);
+    if (currentJob) parseInfo(line, currentJob.pv);
   } else if (line.startsWith('bestmove')) {
-    const token = pendingSearches.shift();
-    if (token !== searchToken) return; // stale result
-    thinking = false;
-    const uci = chooseMove(line.split(' ')[1]);
-    if (uci) {
-      doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
-    }
-    render();
-    // If the player is completely frozen in (no legal moves) the game is over;
-    // render() already reports it.
+    const job = currentJob;
+    currentJob = null;
+    if (job) job.resolve({ bestmove: line.split(' ')[1], pv: job.pv });
   }
 };
 engine.postMessage('uci');
 
-function configureEngine() {
-  if (botId === 'midas') {
-    engine.postMessage('setoption name Skill Level value 20');
-    engine.postMessage('setoption name MultiPV value 6');
-    engine.postMessage('setoption name Contempt value 100'); // hates draws
-  } else {
-    engine.postMessage(`setoption name Skill Level value ${Number(levelSel.value)}`);
-    engine.postMessage('setoption name MultiPV value 1');
-    engine.postMessage('setoption name Contempt value 24');
-  }
+// Run one search. `go` must already include any "searchmoves" (always last).
+function runSearch(fen, go, { multipv = 1, skill = 20, contempt = 24 } = {}) {
+  const run = () =>
+    new Promise((resolve) => {
+      currentJob = { pv: new Map(), resolve };
+      engine.postMessage(`setoption name Skill Level value ${skill}`);
+      engine.postMessage(`setoption name MultiPV value ${multipv}`);
+      engine.postMessage(`setoption name Contempt value ${contempt}`);
+      engine.postMessage(`position fen ${fen}`);
+      engine.postMessage(go);
+    });
+  const p = engineChain.then(run);
+  engineChain = p.catch(() => {});
+  return p;
 }
 
-function parseInfo(line) {
+function parseInfo(line, pvMap) {
   const mpv = /\bmultipv (\d+)/.exec(line);
   const sc = /\bscore (cp|mate) (-?\d+)/.exec(line);
   const pv = /\bpv (\S+)/.exec(line);
   if (!sc || !pv) return;
   let score = Number(sc[2]);
   if (sc[1] === 'mate') score = score > 0 ? 30000 - score * 10 : -30000 - score * 10;
-  pvInfo.set(mpv ? Number(mpv[1]) : 1, { move: pv[1], score });
+  pvMap.set(mpv ? Number(mpv[1]) : 1, { move: pv[1], score });
 }
+
+const withSearchMoves = (go, moves) => go + ' searchmoves ' + moves.map((m) => m.lan).join(' ');
 
 // Low levels also think for less time so they feel weaker / snappier.
 function moveTimeMs() {
   return 200 + Number(levelSel.value) * 50; // 200ms .. 1200ms
 }
 
-function maybeEngineMove() {
+async function maybeEngineMove() {
   if (!engineReady || thinking || gameOverState()) return;
   if (game.turn() === playerColor) return;
   thinking = true;
+  thinkingText = botId === 'midas' ? 'King Midas is plotting…' : 'Stockfish is thinking…';
   render();
-  searchMoves = legalMoves();
-  pvInfo = new Map();
-  pendingSearches.push(searchToken);
-  engine.postMessage(`position fen ${game.fen()}`);
 
-  const skill = Number(levelSel.value);
-  let cmd = `go movetime ${moveTimeMs()}`;
-  if (botId === 'midas') cmd = `go depth ${3 + Math.round(skill / 3)} movetime ${moveTimeMs()}`;
-  // Only let the engine consider moves of non-gold pieces ("searchmoves" must be last)
-  if (frozen.size > 0) cmd += ' searchmoves ' + searchMoves.map((m) => m.lan).join(' ');
-  engine.postMessage(cmd);
+  const token = searchToken;
+  const allowed = legalMoves();
+  const uci = botId === 'midas'
+    ? await midasThink(game.fen(), allowed, token)
+    : await stockfishThink(game.fen(), allowed);
+  if (token !== searchToken) return; // New game / Undo happened meanwhile
+
+  thinking = false;
+  if (uci) doMove({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' });
+  render();
 }
 
 function cancelSearch() {
@@ -211,28 +213,81 @@ function cancelSearch() {
   thinking = false;
 }
 
-function chooseMove(bestUci) {
-  const allowed = new Map(searchMoves.map((m) => [m.lan, m]));
-  if (allowed.size === 0) return null;
+async function stockfishThink(fen, allowed) {
+  let go = `go movetime ${moveTimeMs()}`;
+  if (frozen.size > 0) go = withSearchMoves(go, allowed);
+  const { bestmove } = await runSearch(fen, go, { skill: Number(levelSel.value) });
+  if (allowed.some((m) => m.lan === bestmove)) return bestmove;
+  return allowed.length ? allowed[Math.floor(Math.random() * allowed.length)].lan : null;
+}
 
-  if (botId === 'midas') {
-    // Re-rank the engine's top lines with a big appetite for violence
-    const noise = (20 - Number(levelSel.value)) * 8; // weaker levels = sloppier
-    let best = null;
-    for (const { move, score } of pvInfo.values()) {
-      const m = allowed.get(move);
-      if (!m) continue;
-      const total = score + aggressionBonus(m) + (Math.random() - 0.5) * noise;
-      if (!best || total > best.total) best = { lan: move, total };
+// Squares a Midas pawn capture would turn to gold, in position `board` after the move
+function goldSquaresAfter(board, m) {
+  return forwardDiagonals(m.to, m.color).filter((sq) => board.get(sq));
+}
+
+async function midasThink(fen, allowed, token) {
+  if (allowed.length === 0) return null;
+  const skill = Number(levelSel.value);
+  const depth = 3 + Math.round(skill / 3);
+  const time = moveTimeMs();
+
+  // 1) Normal search: Stockfish's top 6 candidate moves (gold pieces excluded)
+  let go = `go depth ${depth} movetime ${time}`;
+  if (frozen.size > 0) go = withSearchMoves(go, allowed);
+  const first = await runSearch(fen, go, { multipv: 6, contempt: 100 });
+  if (token !== searchToken) return null;
+
+  const byLan = new Map(allowed.map((m) => [m.lan, m]));
+  const scores = new Map();
+  for (const { move, score } of first.pv.values()) if (byLan.has(move)) scores.set(move, score);
+
+  // 2) Golden Touch check: replace Stockfish's guess with a real evaluation
+  const golden = allowed
+    .map((m) => {
+      if (m.piece !== 'p' || !m.captured) return null;
+      const after = new Chess(fen);
+      after.move(m.lan);
+      const gold = goldSquaresAfter(after, m);
+      const enemyGold = gold.filter((sq) => after.get(sq).color !== m.color).length;
+      return gold.length ? { m, after, gold, enemyGold } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.enemyGold - a.enemyGold)
+    .slice(0, 4); // keep thinking time sane
+
+  const verified = new Set();
+  for (const g of golden) {
+    thinkingText = '✨ King Midas eyes a golden capture…';
+    updateStatus();
+    const goldSet = new Set(g.gold);
+    const replies = g.after.moves({ verbose: true }).filter((r) => isMoveAllowed(r, goldSet));
+    let score;
+    if (replies.length === 0) {
+      score = g.after.inCheck() ? 29000 : 0; // frozen into checkmate / no moves
+    } else {
+      const goV = withSearchMoves(`go depth ${depth} movetime ${Math.round(time * 0.6)}`, replies);
+      const res = await runSearch(g.after.fen(), goV, { multipv: 1, contempt: 0 });
+      if (token !== searchToken) return null;
+      const best = res.pv.get(1);
+      if (!best) continue;
+      score = -best.score; // opponent's view -> Midas's view
     }
-    if (best) return best.lan;
+    scores.set(g.m.lan, score);
+    verified.add(g.m.lan);
   }
 
-  if (allowed.has(bestUci)) return bestUci;
-  const first = [...pvInfo.values()].find((p) => allowed.has(p.move));
-  if (first) return first.move;
-  const list = [...allowed.keys()];
-  return list[Math.floor(Math.random() * list.length)];
+  // 3) Pick the most aggressive good move
+  const noise = (20 - skill) * 8; // weaker levels = sloppier
+  let best = null;
+  for (const [lan, score] of scores) {
+    const m = byLan.get(lan);
+    const total = score + aggressionBonus(m, verified.has(lan)) + (Math.random() - 0.5) * noise;
+    if (!best || total > best.total) best = { lan, total };
+  }
+  if (best) return best.lan;
+  if (byLan.has(first.bestmove)) return first.bestmove;
+  return allowed[Math.floor(Math.random() * allowed.length)].lan;
 }
 
 function chebyshev(a, b) {
@@ -249,8 +304,10 @@ function findKing(color) {
   return null;
 }
 
-// Centipawn bonus that makes King Midas prefer attacking moves
-function aggressionBonus(m) {
+// Centipawn bonus that makes King Midas prefer attacking moves.
+// `verified` = this Golden Touch capture was already evaluated properly, so the
+// bonus is just flavour; otherwise it also has to stand in for the evaluation.
+function aggressionBonus(m, verified = false) {
   let b = 0;
   const enemy = m.color === 'w' ? 'b' : 'w';
 
@@ -259,11 +316,12 @@ function aggressionBonus(m) {
 
   // Golden Touch captures are his favourite thing in the world
   if (m.piece === 'p' && m.captured) {
-    b += 50;
+    b += verified ? 30 : 50;
     for (const sq of forwardDiagonals(m.to, m.color)) {
       const p = game.get(sq);
       if (!p) continue;
-      b += p.color === enemy ? 40 + VALUE[p.type] * 0.08 : -20;
+      if (verified) b += p.color === enemy ? 10 : 0;
+      else b += p.color === enemy ? 40 + VALUE[p.type] * 0.08 : -20;
     }
   }
 
@@ -361,7 +419,7 @@ function updateStatus() {
   } else if (game.turn() === playerColor) {
     text = game.inCheck() ? 'Your move – you are in check!' : 'Your move.';
   } else {
-    text = botId === 'midas' ? 'King Midas is plotting…' : 'Stockfish is thinking…';
+    text = thinkingText;
   }
   statusEl.textContent = text;
   noticeEl.textContent = notice;
@@ -456,7 +514,6 @@ document.getElementById('promoCancel').addEventListener('click', () => {
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
 botSel.addEventListener('change', newGame);
-levelSel.addEventListener('change', () => engineReady && configureEngine());
 
 document.getElementById('undo').addEventListener('click', () => {
   hidePromotion();
@@ -491,10 +548,7 @@ function newGame() {
   lastMove = null;
   notice = '';
   renderBotCard();
-  if (engineReady) {
-    configureEngine();
-    engine.postMessage('ucinewgame');
-  }
+  if (engineReady) engineChain = engineChain.then(() => engine.postMessage('ucinewgame'));
   render();
   maybeEngineMove();
 }

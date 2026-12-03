@@ -39,6 +39,15 @@ Bot strength uses Stockfish's `Skill Level` option (0–20) plus a short think t
   - A gold piece can't move (or castle) on its owner's next turn, then thaws. It can still be captured and still gives check.
   - If gold pieces leave a side with no legal moves: in check = checkmate, otherwise draw.
 
+### How Stockfish copes with gold
+
+Stockfish only knows normal chess, so the game works around it:
+
+1. **Gold pieces on the bot's turn** – the engine is given a `searchmoves` list of only the legal non-gold moves, so it never tries to move a frozen piece.
+2. **Golden Touch captures** – for each of Midas's pawn captures (up to 4), the game sets up the position *after* the capture with the touched pieces frozen, then asks Stockfish for the opponent's best reply using only their non-gold pieces. That score replaces Stockfish's normal (gold-blind) evaluation, so Midas really sees things like "your queen is frozen and can't escape".
+
+Limit: it's one reply deep. Further ahead, Stockfish assumes gold pieces can move.
+
 ## Controls
 
 - Click a piece, then click a highlighted square to move. When a pawn reaches the last rank, pick Queen, Rook, Bishop or Knight.
