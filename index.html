@@ -63,6 +63,34 @@
             <button id="promoCancel" class="promo-cancel">Cancel</button>
           </div>
         </div>
+        <div id="duel" class="promo" hidden>
+          <div class="bj-box duel-box">
+            <h3>🥊 1-on-1 King Duel!</h3>
+            <p id="duelScore" class="bj-score"></p>
+            <div class="duel-ring">
+              <div class="duel-fighter">
+                <span id="duelHimIcon" class="bj-piece duel-king"></span>
+                <div class="duel-name">The Brawler</div>
+                <div id="duelHimMove" class="duel-move"></div>
+              </div>
+              <div class="duel-vs">VS</div>
+              <div class="duel-fighter">
+                <span id="duelYouIcon" class="bj-piece duel-king"></span>
+                <div class="duel-name">You</div>
+                <div id="duelYouMove" class="duel-move"></div>
+              </div>
+            </div>
+            <p id="duelTell" class="duel-tell"></p>
+            <p id="duelMsg" class="bj-msg"></p>
+            <div id="duelPicks" class="bj-actions">
+              <button data-move="jab">👊 Jab</button>
+              <button data-move="hook">🥊 Hook</button>
+              <button data-move="block">🛡️ Block</button>
+            </div>
+            <div class="bj-actions"><button id="duelNext" hidden>Next round</button></div>
+            <p class="duel-rules">Jab beats Hook · Hook beats Block · Block beats Jab · loser skips a turn</p>
+          </div>
+        </div>
         <div id="bj" class="promo" hidden>
           <div class="bj-box">
             <h3 id="bjTitle"></h3>

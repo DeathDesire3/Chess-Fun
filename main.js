@@ -36,7 +36,9 @@ const BOTS = {
       'Rage (passive): every point of material he loses makes him wilder; at 9 his King turns ' +
       'into a Berserker King that can also leap like a knight. ' +
       'Abilities: 🗯️ Trash Talk ×3 – clouds part of the board for your next turn; ' +
-      '😤 Taunt ×2 – you must capture something this turn (usually his bait).',
+      '😤 Taunt ×2 – you must capture something this turn (usually his bait); ' +
+      '🥊 1-on-1 King Duel ×1 – unlocks after he has sacrificed 3 pieces: a boxing duel between ' +
+      'the kings, and the loser skips a turn.',
   },
 };
 
@@ -80,12 +82,13 @@ const ABILITIES = {
   bribe: { icon: '💰', name: 'Bribe' },
   trash: { icon: '🗯️', name: 'Trash Talk' },
   taunt: { icon: '😤', name: 'Taunt' },
+  duel: { icon: '🥊', name: '1-on-1 King Duel' },
 };
 const PLAYER_CHARGES = { boost: 3, touch: 1 };
 const BOT_CHARGES = {
   stockfish: { boost: 3, touch: 1 },
   midas: { cage: 2, bribe: 1 },
-  brawler: { trash: 3, taunt: 2 },
+  brawler: { trash: 3, taunt: 2, duel: 1 },
 };
 const freshCharges = () => ({
   [playerColor]: { ...PLAYER_CHARGES },
@@ -106,6 +109,10 @@ const RAGE_STAGES = [
 ];
 let rage = 0;
 let berserk = false;
+let sacrifices = 0;      // pieces he deliberately gave up (🥊 King Duel unlocks at 3)
+let pendingSac = null;   // { sq, piece }: piece he just hung – counts if you take it next move
+let stunned = null;      // colour that skips its next turn (lost the King Duel)
+let busyText = '';
 let forced = null;        // { sq, color }: that side must move the piece on sq next turn
 let boostHints = null;    // moves (lan) shown to the player by Extreme Thinking Boost
 let touchMode = false;    // player is choosing an enemy piece to touch
@@ -233,6 +240,9 @@ function snapshot() {
     taunted,
     rage,
     berserk,
+    sacrifices,
+    pendingSac,
+    stunned,
   };
 }
 
@@ -250,6 +260,9 @@ function restore(snap) {
   taunted = snap.taunted;
   rage = snap.rage;
   berserk = snap.berserk;
+  sacrifices = snap.sacrifices;
+  pendingSac = snap.pendingSac;
+  stunned = snap.stunned;
   boostHints = null;
 }
 
@@ -287,8 +300,55 @@ function doMove(input) {
     if (touched.length) addNotice(`✨ Golden Touch! Midas turned ${touched.join(' and ')} to gold.`);
   }
 
+  if (botId === 'brawler') trackSacrifice(move);
   lastMove = { from: move.from, to: move.to };
   return move;
+}
+
+// 🩸 A sacrifice: he moves a piece where you can take it (undefended, or attacked
+// by something cheaper), giving up more than he captures – and you take it next move.
+function trackSacrifice(move) {
+  const me = botColor();
+  if (move.color === me) {
+    pendingSac = null;
+    if (move.piece === 'k' || move.flags === 'z') return;
+    const net = VALUE[move.piece] - (move.captured ? VALUE[move.captured] : 0);
+    if (net < 100) return;
+    const attackers = game.attackers(move.to, playerColor);
+    if (!attackers.length) return;
+    const defended = game.isAttacked(move.to, me);
+    const cheapest = Math.min(...attackers.map((sq) => VALUE[game.get(sq).type] || 0));
+    if (!defended || cheapest < VALUE[move.piece]) pendingSac = { sq: move.to, piece: move.piece };
+  } else {
+    if (pendingSac && move.to === pendingSac.sq && move.captured) {
+      sacrifices++;
+      addNotice(`🩸 Sacrifice! The Brawler threw away his ${NAMES[pendingSac.piece]} (${Math.min(sacrifices, 3)}/3 for the King Duel).`);
+      if (sacrifices === 3) addNotice('🥊 The Brawler has unlocked 1-on-1 King Duel!');
+    }
+    pendingSac = null;
+  }
+}
+
+// 😵 The King Duel loser skips a turn – unless its king is in check
+function applyStun() {
+  if (!stunned || stunned !== game.turn() || gameOverState()) return false;
+  const you = stunned === playerColor;
+  stunned = null;
+  if (game.inCheck()) {
+    addNotice(`😵 ${you ? 'You shake' : 'The Brawler shakes'} off the stun – the king is in check.`);
+    return false;
+  }
+  const parts = game.fen().split(' ');
+  const wasBlack = parts[1] === 'b';
+  parts[1] = wasBlack ? 'w' : 'b';
+  parts[3] = '-';
+  if (wasBlack) parts[5] = String(Number(parts[5]) + 1);
+  game.load(parts.join(' '));
+  sanList.push('😵');
+  lastMove = null;
+  recordPosition();
+  addNotice(`😵 ${you ? 'You are stunned and skip your turn!' : 'The Brawler is stunned and skips his turn!'}`);
+  return true;
 }
 
 function undoMove() {
@@ -402,6 +462,7 @@ async function maybeEngineMove() {
   thinking = false;
   markPlayerTurn();
   render();
+  if (applyStun()) { render(); maybeEngineMove(); } // you lost the King Duel
 }
 
 const botShortName = () => BOTS[botId].name.replace(/\s*\p{Extended_Pictographic}+\s*$/u, '');
@@ -548,6 +609,10 @@ const TRASH_TALK = [
 async function brawlerAbilities(token) {
   const c = charges[botColor()];
   if (game.turn() !== playerColor || gameOverState() || sanList.length < 8) return;
+  if (c.duel && sacrifices >= 3 && !game.inCheck() && (lastBotEval < 100 || Math.random() < 0.5)) {
+    await brawlerKingDuel(token);
+    return;
+  }
   if (c.taunt && (await brawlerTaunt(token))) return;
   if (token !== searchToken) return;
   if (c.trash) brawlerTrashTalk();
@@ -963,7 +1028,7 @@ function updateStatus() {
   } else if (over === 'fifty') {
     text = 'Draw (50-move rule).';
   } else if (busy) {
-    text = '🃏 Blackjack!';
+    text = busyText || '🃏 Blackjack!';
   } else if (abilityBusy) {
     text = '🧠 Extreme Thinking… scanning the top 10 moves';
   } else if (thinking) {
@@ -998,9 +1063,10 @@ function renderRage() {
   const pct = Math.min(100, (rage / 9) * 100);
   el.classList.toggle('is-berserk', berserk);
   el.querySelector('.rage-fill').style.width = pct + '%';
-  el.querySelector('.rage-text').textContent = berserk
+  el.querySelector('.rage-text').textContent = (berserk
     ? '🪓 BERSERKER KING – his King can leap like a knight'
-    : `🔥 Rage ${rage}/9 – ${RAGE_STAGES[rageStage()].name}`;
+    : `🔥 Rage ${rage}/9 – ${RAGE_STAGES[rageStage()].name}`) +
+    `   ·   🩸 Sacrifices ${sacrifices}` + (sacrifices < 3 ? '/3' : ' – 🥊 King Duel unlocked');
 }
 
 // ---------- Input ----------
@@ -1063,6 +1129,7 @@ async function makePlayerMove(from, to, promotion) {
   selected = null;
   render();
   if (!(await afterMove(move))) return;
+  if (applyStun()) { markPlayerTurn(); render(); return; } // he lost the King Duel
   maybeEngineMove();
 }
 
@@ -1149,6 +1216,7 @@ async function afterMove(move) {
   if (tile && move.to === tile) {
     tile = null;
     busy = true;
+    busyText = '🃏 Blackjack!';
     render();
     try {
       await blackjackTile(move.to, token);
@@ -1353,6 +1421,8 @@ for (const [btn, value] of [[bjUI.hit, 'hit'], [bjUI.stand, 'stand'], [bjUI.next
 
 function abortBlackjack() {
   busy = false;
+  duelEl.hidden = true;
+  if (duelWaiting) { const r = duelWaiting; duelWaiting = null; r('abort'); }
   if (pickMode) finishPick(null);
   bjEl.hidden = true;
   if (bjWaiting) { const r = bjWaiting; bjWaiting = null; r('abort'); }
@@ -1501,7 +1571,8 @@ function renderAbilities() {
   abBoost.disabled = !ok || !mine.boost || !!boostHints;
   abTouch.disabled = !ok || !mine.touch || !!(forced && forced.color === botColor());
   document.getElementById('abBot').textContent = `${botShortName()} has: ` +
-    Object.entries(bot).map(([id, n]) => `${ABILITIES[id].icon} ${ABILITIES[id].name} ×${n}`).join(' · ');
+    Object.entries(bot).map(([id, n]) => `${ABILITIES[id].icon} ${ABILITIES[id].name} ×${n}` +
+      (id === 'duel' && n && sacrifices < 3 ? ` (locked – ${sacrifices}/3 sacrifices)` : '')).join(' · ');
 }
 
 // 🧠 Extreme Thinking Boost: 3 random moves out of Stockfish's top 10, unranked
@@ -1563,6 +1634,100 @@ function finishTouch(sq) {
 }
 document.getElementById('touchCancel').addEventListener('click', () => finishTouch(null));
 
+
+// ---------- 🥊 1-on-1 King Duel (The Brawler) ----------
+const DUEL_MOVES = { jab: '👊 Jab', hook: '🥊 Hook', block: '🛡️ Block' };
+const DUEL_BEATS = { jab: 'hook', hook: 'block', block: 'jab' }; // key beats value
+const DUEL_TELLS = {
+  hook: ["I'm gonna knock that crown clean off!", 'Big swing coming, champ.', 'This one goes all the way to the back rank.'],
+  jab: ['Quick hands, quick hands…', "You won't even see this one.", 'Pop, pop. Faster than you think.'],
+  block: ['Go on, take a swing. I can take it.', "I'll just stand here. Your move, tough guy.", 'Hit me. See what happens.'],
+};
+const duelEl = document.getElementById('duel');
+const duelUI = {
+  score: document.getElementById('duelScore'),
+  himIcon: document.getElementById('duelHimIcon'),
+  youIcon: document.getElementById('duelYouIcon'),
+  himMove: document.getElementById('duelHimMove'),
+  youMove: document.getElementById('duelYouMove'),
+  tell: document.getElementById('duelTell'),
+  msg: document.getElementById('duelMsg'),
+  picks: document.getElementById('duelPicks'),
+  next: document.getElementById('duelNext'),
+};
+let duelWaiting = null;
+duelUI.picks.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-move]');
+  if (btn && duelWaiting) { const r = duelWaiting; duelWaiting = null; r(btn.dataset.move); }
+});
+duelUI.next.addEventListener('click', () => {
+  if (duelWaiting) { const r = duelWaiting; duelWaiting = null; r('next'); }
+});
+const waitDuel = () => new Promise((resolve) => { duelWaiting = resolve; });
+
+async function brawlerKingDuel(token) {
+  charges[botColor()].duel--;
+  busy = true;
+  busyText = '🥊 King Duel!';
+  addNotice('🥊 The Brawler steps into the ring: "Just you and me, King. No pieces. No excuses."');
+  render();
+  const winner = await playKingDuel(token);
+  if (token !== searchToken) return;
+  busy = false;
+  if (!winner) return render();
+  if (winner === 'you') {
+    stunned = botColor();
+    addNotice('🥊 You won the King Duel! The Brawler is stunned and will skip his next turn.');
+  } else {
+    stunned = playerColor;
+    addNotice('🥊 The Brawler won the King Duel – your King is stunned and you skip this turn!');
+  }
+  render();
+}
+
+async function playKingDuel(token) {
+  const score = { you: 0, him: 0 };
+  duelUI.himIcon.replaceChildren(pieceEl(botColor(), 'k'));
+  duelUI.youIcon.replaceChildren(pieceEl(playerColor, 'k'));
+  duelEl.hidden = false;
+  const aborted = () => token !== searchToken;
+  for (let round = 1; score.you < 2 && score.him < 2; round++) {
+    duelUI.score.textContent = `You ${score.you} – ${score.him} The Brawler   (first to 2)`;
+    // He loves the big swing; his tell is honest 70% of the time
+    const r = Math.random();
+    const his = r < 0.45 ? 'hook' : r < 0.75 ? 'jab' : 'block';
+    const others = Object.keys(DUEL_MOVES).filter((m) => m !== his);
+    const told = Math.random() < 0.7 ? his : others[Math.floor(Math.random() * 2)];
+    const lines = DUEL_TELLS[told];
+    duelUI.tell.textContent = `🗯️ Round ${round}: "${lines[Math.floor(Math.random() * lines.length)]}"`;
+    duelUI.himMove.textContent = '❔';
+    duelUI.youMove.textContent = '❔';
+    duelUI.msg.textContent = 'Pick your move:';
+    duelUI.picks.hidden = false;
+    duelUI.next.hidden = true;
+
+    const yours = await waitDuel();
+    if (yours === 'abort' || aborted()) return null;
+    duelUI.picks.hidden = true;
+    duelUI.youMove.textContent = DUEL_MOVES[yours];
+    duelUI.himMove.textContent = DUEL_MOVES[his];
+    let msg;
+    if (yours === his) msg = `Clash! Both throw a ${DUEL_MOVES[his]}. Go again!`;
+    else if (DUEL_BEATS[yours] === his) { score.you++; msg = `Your ${DUEL_MOVES[yours]} beats his ${DUEL_MOVES[his]}!`; }
+    else { score.him++; msg = `His ${DUEL_MOVES[his]} beats your ${DUEL_MOVES[yours]}!`; }
+    const over = score.you >= 2 || score.him >= 2;
+    if (over) msg += score.you >= 2 ? ' 🏆 You win the duel!' : ' 💥 He wins the duel!';
+    duelUI.msg.textContent = msg;
+    duelUI.score.textContent = `You ${score.you} – ${score.him} The Brawler   (first to 2)`;
+    duelUI.next.textContent = over ? 'Continue' : 'Next round';
+    duelUI.next.hidden = false;
+    const n = await waitDuel();
+    if (n === 'abort' || aborted()) return null;
+  }
+  duelEl.hidden = true;
+  return score.you >= 2 ? 'you' : 'him';
+}
+
 // ---------- Buttons ----------
 document.getElementById('newGame').addEventListener('click', newGame);
 colorSel.addEventListener('change', newGame);
@@ -1577,7 +1742,7 @@ undoBtn.addEventListener('click', () => {
   cancelSearch();
   // Undo back to the player's turn (usually your move + the bot's reply)
   undoMove();
-  if (game.turn() !== playerColor) undoMove();
+  while (game.turn() !== playerColor && history.length) undoMove();
   markPlayerTurn();
   selected = null;
   notice = '';
@@ -1613,6 +1778,9 @@ function newGame() {
   taunted = null;
   rage = 0;
   berserk = false;
+  sacrifices = 0;
+  pendingSac = null;
+  stunned = null;
   boostHints = null;
   abilityBusy = false;
   lastBotEval = 0;
